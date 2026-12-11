@@ -10,7 +10,10 @@
 #include <QHash>
 #include <QObject>
 #include <QPair>
+#include <QPointer>
 #include <QSet>
+
+#include "konsoleprivate_export.h"
 
 namespace Konsole
 {
@@ -38,7 +41,7 @@ struct TmuxPaneState {
     QString kittyKeyboardState;
 };
 
-class TmuxPaneStateRecovery : public QObject
+class KONSOLEPRIVATE_EXPORT TmuxPaneStateRecovery : public QObject
 {
     Q_OBJECT
 public:
@@ -61,7 +64,7 @@ private:
     void handlePaneStateResponse(int windowId, bool success, const QString &response, const TmuxFormatSpec &spec);
     void handleCapturePaneResponse(int paneId, bool success, const QString &response);
 
-    TmuxGateway *_gateway;
+    QPointer<TmuxGateway> _gateway;
     TmuxPaneManager *_paneManager;
     QHash<int, TmuxPaneState> _paneStates;
     QHash<int, QPair<int, int>> _paneDimensions; // paneId → (width, height)

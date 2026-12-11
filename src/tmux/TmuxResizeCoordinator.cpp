@@ -128,8 +128,11 @@ TmuxResizeCoordinator::TmuxResizeCoordinator(TmuxGateway *gateway, TmuxControlle
     _resizeTimer.setInterval(100);
     connect(&_resizeTimer, &QTimer::timeout, this, &TmuxResizeCoordinator::sendClientSize);
 
-    connect(qApp, &QApplication::focusChanged, this, [this]() {
-        _resizeTimer.start();
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+        TabbedViewContainer *container = _viewManager->activeContainer();
+        if (container && now && container->window() == now->window()) {
+            _resizeTimer.start();
+        }
     });
     connect(viewManager, &ViewManager::activeViewChanged, this, [this]() {
         qCDebug(KonsoleTmuxResize) << "activeViewChanged → starting resize timer";
@@ -173,12 +176,16 @@ void TmuxResizeCoordinator::onSplitterMoved(ViewSplitter *splitter)
         return;
     }
 
+    if (!_gateway) {
+        return;
+    }
+
     // Send refresh-client -C first so tmux knows the window size,
     // then select-layout to set the exact pane proportions.
     // If we send select-layout alone, a subsequent refresh-client -C
     // (from the debounced timer) would cause tmux to re-layout from
     // scratch, overriding our custom layout.
-    sendClientSize();
+    sendClientSizeInternal(/*ignoreSuppression=*/true);
 
     // Clamp the layout to the actual tmux window size. Konsole's widgets
     // may be larger than what tmux allocated (e.g. due to other attached
@@ -207,6 +214,18 @@ void TmuxResizeCoordinator::onSplitterMoved(ViewSplitter *splitter)
 
 void TmuxResizeCoordinator::sendClientSize()
 {
+    sendClientSizeInternal(/*ignoreSuppression=*/false);
+}
+
+void TmuxResizeCoordinator::sendClientSizeInternal(bool ignoreSuppression)
+{
+    if (!_gateway) {
+        return;
+    }
+    if (!ignoreSuppression && _controller->shouldSuppressResize()) {
+        qCDebug(KonsoleTmuxResize) << "sendClientSize: suppressed by controller state";
+        return;
+    }
     TabbedViewContainer *container = _viewManager->activeContainer();
     if (!container) {
         qCDebug(KonsoleTmuxResize) << "sendClientSize: no active container, aborting";
@@ -282,7 +301,7 @@ void TmuxResizeCoordinator::sendClientSize()
         // Hidden pages may not have processed their resize events yet. The
         // current page has the space all tabs share in this container.
         const bool hiddenTab = !page->isVisible() && page->window()->isVisible();
-        const QSize pageSize = hiddenTab ? container->currentWidget()->size() : page->size();
+        const QSize pageSize = hiddenTab && container->currentWidget() ? container->currentWidget()->size() : page->size();
         const QSize availableSize = page->isConstrained() || hiddenTab ? pageSize : QSize();
         PaneCells pixelCells = maxCellsForWidget(windowSplitter, availableSize);
         if (windowSplitter->terminalMaximized()) {
@@ -296,8 +315,15 @@ void TmuxResizeCoordinator::sendClientSize()
                 }
             }
         }
-        int totalCols = qBound(1, qMax(layoutCells.width(), pixelCells.cols), 1023);
-        int totalLines = qMax(1, qMax(layoutCells.height(), pixelCells.rows));
+        // When a tab was hidden while the MainWindow shrank, its layoutCells
+        // still reflect the old page->size(), whereas pixelCells measures the
+        // container's current pageSize. Use pixelCells directly in that case
+        // so background tmux windows shrink alongside the window.
+        const bool hiddenTabResized = hiddenTab && pageSize.isValid() && pageSize != page->size() && pixelCells.cols > 0 && pixelCells.rows > 0;
+        const int rawCols = hiddenTabResized ? pixelCells.cols : qMax(layoutCells.width(), pixelCells.cols);
+        const int rawLines = hiddenTabResized ? pixelCells.rows : qMax(layoutCells.height(), pixelCells.rows);
+        int totalCols = qBound(1, rawCols, 1023);
+        int totalLines = qMax(1, rawLines);
 
         qCDebug(KonsoleTmuxResize) << "  computeSize tree: windowId=" << windowId << "pageSize=" << page->size() << "splitterSize=" << windowSplitter->size()
                                    << "layoutCells=" << layoutCells << "pixelCells=" << QSize(pixelCells.cols, pixelCells.rows) << "→ cols=" << totalCols
@@ -314,6 +340,10 @@ void TmuxResizeCoordinator::sendClientSize()
                                        << "size changed from" << lastSize << "to" << QSize(totalCols, totalLines)
                                        << "→ sending refresh-client -C";
             lastSize = QSize(totalCols, totalLines);
+            // Our cached tmux window size predates this refresh-client -C;
+            // drop it so an immediately following select-layout (e.g. from
+            // onSplitterMoved) is not clamped to the old pre-resize bounds.
+            _tmuxWindowSizes.remove(windowId);
             _gateway->sendCommand(TmuxCommand(QStringLiteral("refresh-client"))
                                       .flag(QStringLiteral("-C"))
                                       .arg(QLatin1Char('@') + QString::number(windowId) + QLatin1Char(':') + QString::number(totalCols) + QLatin1Char('x')

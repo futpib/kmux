@@ -12,8 +12,11 @@
 #include <QList>
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
+
+#include "konsoleprivate_export.h"
 
 namespace Konsole
 {
@@ -36,7 +39,7 @@ struct TmuxPaneModeState {
     QString selectionMode;
 };
 
-class TmuxPaneManager : public QObject
+class KONSOLEPRIVATE_EXPORT TmuxPaneManager : public QObject
 {
     Q_OBJECT
 public:
@@ -85,7 +88,7 @@ private:
     void leaveCopyMode(int paneId, bool cancelServerMode);
     void requestCopyModeRecovery(int paneId);
 
-    TmuxGateway *_gateway;
+    QPointer<TmuxGateway> _gateway;
     QMap<int, Session *> _paneToSession;
     QHash<Session *, int> _sessionToPane;
     QTimer _paneTitleQueryTimer;

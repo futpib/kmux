@@ -114,7 +114,7 @@ ecm_add_test(
     TmuxTestFixture.cpp
     TmuxPaneStateRecoveryTest.cpp
     TEST_NAME TmuxPaneStateRecoveryTest
-    LINK_LIBRARIES konsoleapp konsoleprivate KF6::Parts Qt::Test
+    LINK_LIBRARIES konsoleapp konsoleprivate KF6::Parts Qt::Multimedia Qt::Test
 )
 
 ecm_add_test(
@@ -128,7 +128,7 @@ ecm_add_test(
     TmuxTestFixture.cpp
     TmuxIntegrationTest.cpp
     TEST_NAME TmuxIntegrationTest
-    LINK_LIBRARIES konsoleapp konsoleprivate KF6::Parts Qt::Test
+    LINK_LIBRARIES konsoleapp konsoleprivate KF6::Parts KF6::Pty Qt::Test
 )
 
 ecm_add_test(

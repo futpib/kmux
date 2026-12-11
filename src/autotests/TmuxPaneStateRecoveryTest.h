@@ -21,6 +21,7 @@ private Q_SLOTS:
     void testCapturePaneRealisticPrompt();
     void testCapturePaneWideMismatch();
     void testCapturePaneFromRealTmux();
+    void testRecoveryResetsStaleModesAndClearsScrollback();
 };
 }
 

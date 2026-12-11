@@ -90,7 +90,9 @@ Session *TmuxPaneManager::createPaneSession(int paneId)
             } else {
                 command.arg(QLatin1String(TmuxKittyKeyboardStateOption)).singleQuotedArg(state);
             }
-            _gateway->sendCommand(command);
+            if (_gateway) {
+                _gateway->sendCommand(command);
+            }
         });
     }
 
@@ -99,7 +101,7 @@ Session *TmuxPaneManager::createPaneSession(int paneId)
         // (not by tmux), so we need to tell tmux to kill the pane.
         // When tmux initiates the close, destroyPaneSession() removes the
         // pane from _paneToSession before calling session->close().
-        if (_paneToSession.value(paneId) == session) {
+        if (_paneToSession.value(paneId) == session && _gateway) {
             _gateway->sendCommand(TmuxCommand(QStringLiteral("kill-pane")).paneTarget(paneId));
         }
     });
@@ -136,6 +138,18 @@ void TmuxPaneManager::destroyPaneSession(int paneId)
         Session *session = it.value();
         _paneToSession.erase(it);
         _sessionToPane.remove(session);
+        // Clear per-pane state eagerly so a replacement session created for
+        // the same paneId before deferred deletion doesn't inherit stale copy
+        // mode or output suppression state.
+        _paneModeKnown.remove(paneId);
+        _paneModeEpoch.remove(paneId);
+        _paneModes.remove(paneId);
+        _paneModeStates.remove(paneId);
+        _pendingInput.remove(paneId);
+        _nativeCopyPanes.remove(paneId);
+        _serverBackedCopyPanes.remove(paneId);
+        _copyRecoveryPending.remove(paneId);
+        _suppressedPanes.remove(paneId);
         session->close();
     }
 }
@@ -243,7 +257,7 @@ void TmuxPaneManager::queryPaneTitleInfo()
 void TmuxPaneManager::sendPaneTitleQuery()
 {
     _paneTitleQueryRequested = false;
-    if (_paneToSession.isEmpty()) {
+    if (_paneToSession.isEmpty() || !_gateway) {
         return;
     }
     TmuxFormatSpec spec({
@@ -385,6 +399,9 @@ void TmuxPaneManager::sendInput(int paneId, const PaneInput &input)
         }
         return;
     }
+    if (!_gateway) {
+        return;
+    }
     if (input.prefix) {
         _gateway->sendCommand(TmuxCommand(QStringLiteral("send-prefix")).paneTarget(paneId));
     } else {
@@ -394,6 +411,9 @@ void TmuxPaneManager::sendInput(int paneId, const PaneInput &input)
 
 void TmuxPaneManager::cancelPaneMode(int paneId, const QString &mode)
 {
+    if (!_gateway) {
+        return;
+    }
     if (mode == QLatin1String("copy-mode")) {
         _gateway->sendCommand(TmuxCommand(QStringLiteral("send-keys")).flag(QStringLiteral("-X")).paneTarget(paneId).arg(QStringLiteral("cancel")));
         return;
@@ -492,8 +512,18 @@ void TmuxPaneManager::leaveCopyMode(int paneId, bool cancelServerMode)
     }
 
     _serverBackedCopyPanes.remove(paneId);
+    // Invalidate cached mode so keys typed right after exiting copy mode queue
+    // in _pendingInput until the server confirms normal mode, instead of being
+    // dropped while `_paneModes[paneId]` still says "copy-mode".
+    invalidatePaneMode(paneId);
+    _paneModes.remove(paneId);
+    if (!_gateway) {
+        requestCopyModeRecovery(paneId);
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("send-keys")).flag(QStringLiteral("-X")).paneTarget(paneId).arg(QStringLiteral("cancel")),
                           [this, paneId](bool, const QString &) {
+                              queryPaneTitleInfo();
                               requestCopyModeRecovery(paneId);
                           });
 }

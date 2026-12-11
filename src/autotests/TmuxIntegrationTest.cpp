@@ -64,6 +64,7 @@
 #include "../tmux/TmuxPaneStateRecovery.h"
 #include "../tmux/TmuxPrefixPalette.h"
 #include "../tmux/TmuxProcessBridge.h"
+#include "../tmux/TmuxRshProcess.h"
 #include "../tmux/TmuxTreeModel.h"
 #include "../tmux/TmuxTreeSwitcher.h"
 #include "../widgets/TabPageWidget.h"
@@ -1158,7 +1159,10 @@ void TmuxIntegrationTest::testTmuxAttachComplexPromptRecovery()
     // Wait for prompt to render
     QTest::qWait(500);
 
-    // Run a command so we have some content
+    // Run a command so we have some content. Print enough lines below the
+    // marker that bash's SIGWINCH prompt redraw (which sends \033M\033[K for
+    // each wrapped row of the 28-column PS1) doesn't erase it inside tmux
+    // itself when kmux grows the window to 90x34.
     QProcess sendCmd;
     sendCmd.start(tmuxPath,
                   {QStringLiteral("-S"),
@@ -1166,7 +1170,7 @@ void TmuxIntegrationTest::testTmuxAttachComplexPromptRecovery()
                    QStringLiteral("send-keys"),
                    QStringLiteral("-t"),
                    ctx.sessionName,
-                   QStringLiteral("echo 'PROMPT_TEST_OUTPUT'"),
+                   QStringLiteral("printf 'PROMPT_TEST_OUTPUT\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n'"),
                    QStringLiteral("Enter")});
     QVERIFY(sendCmd.waitForFinished(5000));
     QCOMPARE(sendCmd.exitCode(), 0);
@@ -11001,6 +11005,215 @@ void TmuxIntegrationTest::testDeepLayoutResize()
         controller->sendClientSize();
     }
     qInfo() << "nested layout traversal:" << depth << "levels," << timer.nsecsElapsed() / iterations << "ns/call";
+}
+
+void TmuxIntegrationTest::testColdRestoreSixPanesAndDashWindowName()
+{
+    const QString tmuxPath = TmuxTestFixture::findTmuxOrSkip();
+    if (tmuxPath.isEmpty()) {
+        QSKIP("tmux command not found.");
+    }
+
+    QTemporaryDir socketDir;
+    QVERIFY(socketDir.isValid());
+    const QString socketPath = socketDir.path() + QStringLiteral("/cold-six-panes.sock");
+    const QString sessionName = QStringLiteral("sixpanes");
+
+    auto runTmux = [&](const QStringList &args, QString *stdoutOut = nullptr) -> bool {
+        QProcess proc;
+        proc.start(tmuxPath, QStringList{QStringLiteral("-S"), socketPath} + args);
+        if (!proc.waitForFinished(5000)) {
+            return false;
+        }
+        if (stdoutOut) {
+            *stdoutOut = QString::fromUtf8(proc.readAllStandardOutput());
+        }
+        return proc.exitCode() == 0;
+    };
+    auto cleanup = qScopeGuard([&] {
+        runTmux({QStringLiteral("kill-server")});
+    });
+
+    // Create a 6-pane window named "-zsh" (starts with '-' which previously
+    // broke `rename-window` without `--`, and 6 panes previously hit
+    // "create pane failed: pane too small" during cold restore at 80x24).
+    QVERIFY(runTmux({QStringLiteral("-f"),
+                     QStringLiteral("/dev/null"),
+                     QStringLiteral("new-session"),
+                     QStringLiteral("-d"),
+                     QStringLiteral("-s"),
+                     sessionName,
+                     QStringLiteral("-x"),
+                     QStringLiteral("160"),
+                     QStringLiteral("-y"),
+                     QStringLiteral("48"),
+                     QStringLiteral("sleep 120")}));
+    QVERIFY(runTmux({QStringLiteral("set-option"), QStringLiteral("-g"), QStringLiteral("automatic-rename"), QStringLiteral("off")}));
+    QVERIFY(runTmux({QStringLiteral("rename-window"), QStringLiteral("-t"), sessionName + QStringLiteral(":0"), QStringLiteral("--"), QStringLiteral("-zsh")}));
+    for (int i = 0; i < 5; ++i) {
+        QVERIFY(runTmux(
+            {QStringLiteral("split-window"), QStringLiteral("-d"), QStringLiteral("-t"), sessionName + QStringLiteral(":0"), QStringLiteral("sleep 120")}));
+        QVERIFY(runTmux({QStringLiteral("select-layout"), QStringLiteral("-t"), sessionName + QStringLiteral(":0"), QStringLiteral("tiled")}));
+    }
+
+    auto *sourceMw = new MainWindow();
+    QPointer<MainWindow> sourceGuard(sourceMw);
+    auto *sourceBridge = new TmuxProcessBridge(sourceMw->viewManager(), sourceMw);
+    QVERIFY(sourceBridge->start(tmuxPath,
+                                {QStringLiteral("-S"), socketPath},
+                                {QStringLiteral("new-session"), QStringLiteral("-A"), QStringLiteral("-s"), sessionName}));
+    QTRY_VERIFY_WITH_TIMEOUT(sourceBridge->controller()->workspaceSnapshot().isValid() && sourceBridge->controller()->workspaceSnapshot().windows.size() == 1
+                                 && sourceBridge->controller()->workspaceSnapshot().windows.first().panes.size() == 6,
+                             15000);
+    const TmuxWorkspaceSnapshot snapshot = sourceBridge->controller()->workspaceSnapshot();
+    QCOMPARE(snapshot.windows.first().name, QStringLiteral("-zsh"));
+    delete sourceGuard.data();
+
+    // Simulate reboot: kill server and wait for it to stop accepting clients.
+    runTmux({QStringLiteral("kill-server")});
+    QTRY_VERIFY_WITH_TIMEOUT(!runTmux({QStringLiteral("list-sessions")}), 5000);
+    QFile::remove(socketPath);
+
+    // Cold restore into a fresh hidden window (default 80x24 in tmux).
+    const QString launchToken = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto *restoredMw = new MainWindow();
+    QPointer<MainWindow> restoredGuard(restoredMw);
+    auto *restoredBridge = new TmuxProcessBridge(restoredMw->viewManager(), restoredMw);
+    QVERIFY(restoredBridge->start(tmuxPath,
+                                  {QStringLiteral("-S"), socketPath},
+                                  {QStringLiteral("new-session"),
+                                   QStringLiteral("-A"),
+                                   QStringLiteral("-e"),
+                                   QStringLiteral("KMUX_RESTORE_LAUNCH=") + launchToken,
+                                   QStringLiteral("-s"),
+                                   sessionName}));
+    QTRY_VERIFY_WITH_TIMEOUT(restoredBridge->controller()->sessionId() >= 0 && restoredMw->viewManager()->activeContainer()->count() >= 1, 10000);
+
+    bool done = false;
+    QString err;
+    TmuxController::WorkspaceRestoreResult result = TmuxController::WorkspaceRestoreResult::Failed;
+    restoredBridge->controller()->restoreWorkspace(snapshot, launchToken, [&](TmuxController::WorkspaceRestoreResult r, const QString &e) {
+        result = r;
+        err = e;
+        done = true;
+    });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 20000);
+    QCOMPARE(err, QString());
+    QCOMPARE(result, TmuxController::WorkspaceRestoreResult::ColdRestore);
+
+    QString panesOut;
+    QVERIFY(runTmux({QStringLiteral("list-panes"), QStringLiteral("-s"), QStringLiteral("-t"), sessionName, QStringLiteral("-F"), QStringLiteral("#{pane_id}")},
+                    &panesOut));
+    QCOMPARE(panesOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts).size(), 6);
+
+    QString winNameOut;
+    QVERIFY(runTmux({QStringLiteral("list-windows"), QStringLiteral("-t"), sessionName, QStringLiteral("-F"), QStringLiteral("#{window_name}")}, &winNameOut));
+    QCOMPARE(winNameOut.trimmed(), QStringLiteral("-zsh"));
+
+    delete restoredGuard.data();
+}
+
+void TmuxIntegrationTest::testPrefixPaletteShiftKeysAndEscapedBindings()
+{
+    const QString tmuxPath = TmuxTestFixture::findTmuxOrSkip();
+    if (tmuxPath.isEmpty()) {
+        QSKIP("tmux command not found.");
+    }
+
+    // 1. Unit checks for Shift-modified special keys & BTab token mapping.
+    QKeyEvent shiftUp(QEvent::KeyPress, Qt::Key_Up, Qt::ShiftModifier);
+    QCOMPARE(TmuxPrefixPalette::keyEventToTmuxToken(&shiftUp), QStringLiteral("S-Up"));
+
+    QKeyEvent ctrlShiftRight(QEvent::KeyPress, Qt::Key_Right, Qt::ControlModifier | Qt::ShiftModifier);
+    QCOMPARE(TmuxPrefixPalette::keyEventToTmuxToken(&ctrlShiftRight), QStringLiteral("C-S-Right"));
+
+    QKeyEvent backtab(QEvent::KeyPress, Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(TmuxPrefixPalette::keyEventToTmuxToken(&backtab), QStringLiteral("BTab"));
+
+    // 2. Integration check: escaped M-; binding and choose-tree -sZ flag ordering.
+    TmuxTestFixture::SessionContext ctx;
+    TmuxTestFixture::setupSinglePane(QStringLiteral("sleep 120"), tmuxPath, m_tmuxTmpDir.path(), ctx);
+    auto cleanup = qScopeGuard([&] {
+        TmuxTestFixture::killTmuxSession(tmuxPath, ctx);
+    });
+
+    auto runTmux = [&](const QStringList &args) {
+        QProcess p;
+        p.start(tmuxPath, QStringList{QStringLiteral("-S"), ctx.socketPath} + args);
+        return p.waitForFinished(5000) && p.exitCode() == 0;
+    };
+    QVERIFY(runTmux({QStringLiteral("bind-key"), QStringLiteral("-T"), QStringLiteral("prefix"), QStringLiteral("M-\\;"), QStringLiteral("last-pane")}));
+    QVERIFY(runTmux({QStringLiteral("bind-key"), QStringLiteral("-T"), QStringLiteral("prefix"), QStringLiteral("C-\\"), QStringLiteral("split-window")}));
+    QVERIFY(runTmux({QStringLiteral("bind-key"),
+                     QStringLiteral("-T"),
+                     QStringLiteral("prefix"),
+                     QStringLiteral("s"),
+                     QStringLiteral("choose-tree"),
+                     QStringLiteral("-sZ")}));
+
+    TmuxTestFixture::AttachResult attach;
+    TmuxTestFixture::attachKonsole(tmuxPath, ctx, attach);
+    auto *controller = attach.bridge->controller();
+    QVERIFY(controller);
+
+    QTRY_VERIFY_WITH_TIMEOUT(!controller->prefixBindings().isEmpty(), 10000);
+    bool foundAltSemicolon = false;
+    bool foundCtrlBackslash = false;
+    for (const auto &b : controller->prefixBindings()) {
+        if (b.keyToken == QLatin1String("M-;")) {
+            foundAltSemicolon = true;
+        }
+        if (b.keyToken == QLatin1String("C-\\")) {
+            foundCtrlBackslash = true;
+        }
+    }
+    QVERIFY2(foundAltSemicolon, "parseBindKeyLine did not unescape \"M-;\" binding token to M-;");
+    QVERIFY2(foundCtrlBackslash, "parseBindKeyLine did not unescape C-\\\\ binding token to C-\\");
+
+    // Triggering `s` bound to `choose-tree -sZ` must open TmuxTreeSwitcher in
+    // Sessions mode, and `w` bound to `choose-tree -wZ` must open Windows mode
+    // (regardless of flag ordering inside the cluster).
+    QList<TmuxPrefixBinding> paletteBindings = {
+        {QStringLiteral("s"), QStringLiteral("choose-tree -sZ")},
+        {QStringLiteral("w"), QStringLiteral("choose-tree -wZ")},
+    };
+    {
+        auto *palette = new TmuxPrefixPalette(attach.mw->viewManager(), controller, paletteBindings);
+        QPointer<TmuxPrefixPalette> paletteGuard(palette);
+        QKeyEvent pressS(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier, QStringLiteral("s"));
+        QCoreApplication::sendEvent(palette, &pressS);
+
+        TmuxTreeSwitcher *switcher = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((switcher = attach.mw->findChild<TmuxTreeSwitcher *>()) != nullptr, 5000);
+        QCOMPARE(switcher->initialMode(), TmuxTreeSwitcher::InitialMode::Sessions);
+        delete switcher;
+        QTRY_VERIFY_WITH_TIMEOUT(!paletteGuard, 5000);
+    }
+    {
+        auto *palette = new TmuxPrefixPalette(attach.mw->viewManager(), controller, paletteBindings);
+        QPointer<TmuxPrefixPalette> paletteGuard(palette);
+        QKeyEvent pressW(QEvent::KeyPress, Qt::Key_W, Qt::NoModifier, QStringLiteral("w"));
+        QCoreApplication::sendEvent(palette, &pressW);
+
+        TmuxTreeSwitcher *switcher = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((switcher = attach.mw->findChild<TmuxTreeSwitcher *>()) != nullptr, 5000);
+        QCOMPARE(switcher->initialMode(), TmuxTreeSwitcher::InitialMode::Windows);
+        delete switcher;
+        QTRY_VERIFY_WITH_TIMEOUT(!paletteGuard, 5000);
+    }
+}
+
+void TmuxIntegrationTest::testRshProcessUnregistersVirtualSession()
+{
+    const int beforeCount = SessionManager::instance()->sessions().size();
+    {
+        TmuxRshProcess rsh(QStringLiteral("ssh example.invalid"), false);
+        QCOMPARE(SessionManager::instance()->sessions().size(), beforeCount + 1);
+    }
+    // After ~TmuxRshProcess(), SessionManager must NOT retain a dangling pointer.
+    QCOMPARE(SessionManager::instance()->sessions().size(), beforeCount);
+    QCoreApplication::processEvents();
+    QCOMPARE(SessionManager::instance()->sessions().size(), beforeCount);
 }
 
 QTEST_MAIN(TmuxIntegrationTest)

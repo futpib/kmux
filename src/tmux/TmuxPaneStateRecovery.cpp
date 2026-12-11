@@ -57,6 +57,9 @@ TmuxFormatSpec paneStateSpec()
 
 void TmuxPaneStateRecovery::queryPaneStates(int windowId)
 {
+    if (!_gateway) {
+        return;
+    }
     TmuxFormatSpec spec = paneStateSpec();
     _gateway->sendCommand(TmuxCommand(QStringLiteral("list-panes")).windowTarget(windowId).format(spec),
                           [this, windowId, spec](bool success, const QString &response) {
@@ -108,6 +111,10 @@ void TmuxPaneStateRecovery::setPaneDimensions(int paneId, int width, int height)
 
 void TmuxPaneStateRecovery::capturePaneHistory(int paneId)
 {
+    if (!_gateway) {
+        Q_EMIT paneRecoveryComplete(paneId);
+        return;
+    }
     _pendingCapture.insert(paneId);
     const auto *session = _paneManager->sessionForPane(paneId);
     const int historyLimit = session ? session->historySize() : -1;
@@ -155,21 +162,24 @@ void TmuxPaneStateRecovery::handleCapturePaneResponse(int paneId, bool success, 
 
     // If the pane is on the alternate screen (a full-screen TUI like htop/vim),
     // capture-pane returns the *alternate* screen's contents — so we must switch
-    // to the alternate screen BEFORE injecting the captured frame. Entering the
-    // alternate screen clears it, so doing this after injection (as
-    // applyPaneState used to) would wipe the frame we just painted and leave the
-    // active screen blank — the TUI then only ever shows subsequent %output
-    // diffs on an empty screen. Entering it first means the frame lands on the
-    // alternate screen where it belongs.
-    const bool alternateOn = _paneStates.contains(paneId) && _paneStates[paneId].alternateOn;
+    // to the alternate screen BEFORE injecting the captured frame. Conversely,
+    // if the pane left the alternate screen while disconnected or suppressed,
+    // explicitly return to the primary screen before replaying history.
+    const bool hasState = _paneStates.contains(paneId);
+    const bool alternateOn = hasState && _paneStates[paneId].alternateOn;
     if (alternateOn) {
         static const char altScreenSeq[] = "\033[?1049h";
         session->injectData(altScreenSeq, sizeof(altScreenSeq) - 1);
+    } else if (hasState) {
+        static const char mainScreenSeq[] = "\033[?1049l";
+        session->injectData(mainScreenSeq, sizeof(mainScreenSeq) - 1);
     }
 
-    // Clear any garbled content from %output that arrived before the
-    // emulation was sized correctly
-    static const char clearSeq[] = "\033[2J\033[H";
+    // Reset SGR attributes, DECSTBM scroll margins, insert/origin/wrap modes,
+    // and clear existing scrollback + visible screen before replaying captured
+    // history so prior scrollback is not duplicated and active margins/modes
+    // cannot mangle the capture.
+    static const char clearSeq[] = "\033[0m\033[r\033[4l\033[?6l\033[?7h\033[3J\033[2J\033[H";
     session->injectData(clearSeq, sizeof(clearSeq) - 1);
 
     // Do NOT trim trailing blank lines. `capture-pane -p -S -` returns the full
@@ -227,16 +237,16 @@ void TmuxPaneStateRecovery::applyPaneState(int paneId)
     const TmuxPaneState &state = _paneStates[paneId];
     QByteArray seq;
 
-    if (auto *vtEmulation = qobject_cast<Vt102Emulation *>(session->emulation()); vtEmulation && !state.kittyKeyboardState.isEmpty()) {
+    if (auto *vtEmulation = qobject_cast<Vt102Emulation *>(session->emulation())) {
         vtEmulation->restoreKittyKeyboardState(state.kittyKeyboardState);
     }
 
-    // Note: entering the alternate screen (\033[?1049h) is NOT done here. For an
-    // alternate-screen pane handleCapturePaneResponse switches to it *before*
-    // injecting the captured frame, because \033[?1049h clears the screen — doing
-    // it here (after injection) would wipe the recovered frame. By the time this
-    // runs we're already on the correct screen; only cursor/scroll/mode state
-    // remains to restore.
+    // Note: entering/leaving the alternate screen (\033[?1049h / \033[?1049l)
+    // is handled in handleCapturePaneResponse *before* injecting the captured
+    // frame, because \033[?1049h clears the screen. By the time this runs we're
+    // already on the correct screen; explicitly reconcile both enabled and
+    // disabled modes so recovering an existing VirtualSession clears stale
+    // modes from a TUI that exited while disconnected/suppressed.
 
     if (state.scrollRegionUpper != 0 || state.scrollRegionLower != -1) {
         int lower = state.scrollRegionLower;
@@ -244,42 +254,22 @@ void TmuxPaneStateRecovery::applyPaneState(int paneId)
             lower = 9999;
         }
         seq.append(QStringLiteral("\033[%1;%2r").arg(state.scrollRegionUpper + 1).arg(lower + 1).toUtf8());
+    } else {
+        seq.append("\033[r");
     }
 
     seq.append(QStringLiteral("\033[%1;%2H").arg(state.cursorY + 1).arg(state.cursorX + 1).toUtf8());
 
-    if (!state.cursorVisible) {
-        seq.append("\033[?25l");
-    }
+    seq.append(state.cursorVisible ? "\033[?25h" : "\033[?25l");
+    seq.append(state.insertMode ? "\033[4h" : "\033[4l");
+    seq.append(state.appCursorKeys ? "\033[?1h" : "\033[?1l");
+    seq.append(state.appKeypad ? "\033=" : "\033>");
+    seq.append(state.wrapMode ? "\033[?7h" : "\033[?7l");
 
-    if (state.insertMode) {
-        seq.append("\033[4h");
-    }
-
-    if (state.appCursorKeys) {
-        seq.append("\033[?1h");
-    }
-
-    if (state.appKeypad) {
-        seq.append("\033=");
-    }
-
-    if (!state.wrapMode) {
-        seq.append("\033[?7l");
-    }
-
-    if (state.mouseStandard) {
-        seq.append("\033[?1000h");
-    }
-    if (state.mouseButton) {
-        seq.append("\033[?1002h");
-    }
-    if (state.mouseAny) {
-        seq.append("\033[?1003h");
-    }
-    if (state.mouseSGR) {
-        seq.append("\033[?1006h");
-    }
+    seq.append(state.mouseStandard ? "\033[?1000h" : "\033[?1000l");
+    seq.append(state.mouseButton ? "\033[?1002h" : "\033[?1002l");
+    seq.append(state.mouseAny ? "\033[?1003h" : "\033[?1003l");
+    seq.append(state.mouseSGR ? "\033[?1006h" : "\033[?1006l");
 
     if (!seq.isEmpty()) {
         session->injectData(seq.constData(), seq.size());
@@ -291,6 +281,8 @@ void TmuxPaneStateRecovery::applyPaneState(int paneId)
 void TmuxPaneStateRecovery::clear()
 {
     _paneStates.clear();
+    _paneDimensions.clear();
+    _pendingCapture.clear();
 }
 
 } // namespace Konsole

@@ -13,8 +13,14 @@
 #include "../Emulation.h"
 #include "../Screen.h"
 #include "../ScreenWindow.h"
+#include "../Vt102Emulation.h"
 #include "../session/VirtualSession.h"
+#include "../tmux/TmuxGateway.h"
+#include "../tmux/TmuxPaneManager.h"
+#include "../tmux/TmuxPaneStateRecovery.h"
 #include "TmuxTestFixture.h"
+
+#include <QRegularExpression>
 
 using namespace Konsole;
 
@@ -183,6 +189,92 @@ void TmuxPaneStateRecoveryTest::testCapturePaneFromRealTmux()
 
     // Cleanup tmux session
     TmuxTestFixture::killTmuxSession(tmuxPath, ctx);
+}
+
+void TmuxPaneStateRecoveryTest::testRecoveryResetsStaleModesAndClearsScrollback()
+{
+    QList<QByteArray> sentCommands;
+    TmuxGateway gateway([&](const QByteArray &data) {
+        sentCommands.append(data);
+    });
+    TmuxPaneManager paneManager(&gateway);
+    TmuxPaneStateRecovery recovery(&gateway, &paneManager);
+
+    auto *session = qobject_cast<VirtualSession *>(paneManager.createPaneSession(0));
+    QVERIFY(session);
+    session->emulation()->setImageSize(24, 80);
+
+    // Put the live session into a dirty TUI state: primary scrollback + alt screen
+    // + mouse SGR + app cursor + Kitty keyboard mode.
+    const QByteArray dirty("OLD_SCROLLBACK_LINE\r\n\033[?1049h\033[?1006h\033[?1000h\033[?1h\033[>5uALT_SCREEN_TEXT");
+    session->injectData(dirty.constData(), dirty.size());
+    auto *vt = qobject_cast<Vt102Emulation *>(session->emulation());
+    QVERIFY(vt);
+    QVERIFY(!vt->kittyKeyboardState().isEmpty());
+
+    // Drain the set-option command emitted by kittyKeyboardStateChanged above.
+    const int preQueryCommands = sentCommands.size();
+    for (int i = 0; i < preQueryCommands; ++i) {
+        gateway.processLine(QByteArray("%begin 1779000000 ") + QByteArray::number(i) + " 1");
+        gateway.processLine(QByteArray("%end 1779000000 ") + QByteArray::number(i) + " 1");
+    }
+
+    // Now simulate recovery after the TUI exited while disconnected: tmux reports
+    // alternate_on=0, default modes, empty Kitty keyboard state, and clean shell output.
+    recovery.queryPaneStates(0);
+    QCOMPARE(sentCommands.size(), preQueryCommands + 1);
+    const QString listCmd = QString::fromUtf8(sentCommands.last());
+    QRegularExpression fsRe(QStringLiteral("__KMUX_FS_[0-9a-f]{8}__"));
+    QRegularExpression rsRe(QStringLiteral("__KMUX_RS_[0-9a-f]{8}__"));
+    const QString fs = fsRe.match(listCmd).captured(0);
+    const QString rs = rsRe.match(listCmd).captured(0);
+    QVERIFY(!fs.isEmpty() && !rs.isEmpty());
+
+    const QString stateRow =
+        QStringList{
+            QStringLiteral("%0"), // pane_id
+            QStringLiteral("0"), // alternate_on
+            QStringLiteral("2"), // cursor_x
+            QStringLiteral("0"), // cursor_y
+            QStringLiteral("0"), // scroll_region_upper
+            QStringLiteral("23"), // scroll_region_lower
+            QStringLiteral("1"), // cursor_flag
+            QStringLiteral("0"), // insert_flag
+            QStringLiteral("0"), // keypad_cursor_flag
+            QStringLiteral("0"), // keypad_flag
+            QStringLiteral("1"), // wrap_flag
+            QStringLiteral("0"), // mouse_standard_flag
+            QStringLiteral("0"), // mouse_button_flag
+            QStringLiteral("0"), // mouse_any_flag
+            QStringLiteral("0"), // mouse_sgr_flag
+            QString(), // @kmux-kitty-keyboard-state
+        }
+            .join(fs)
+        + rs;
+
+    gateway.processLine("%begin 1779000000 1 1");
+    gateway.processLine(stateRow.toUtf8());
+    gateway.processLine("%end 1779000000 1 1");
+
+    recovery.setPaneDimensions(0, 80, 24);
+    recovery.capturePaneHistory(0);
+    gateway.processLine("%begin 1779000000 2 1");
+    gateway.processLine("FRESH_RECOVERED_PROMPT");
+    gateway.processLine("%end 1779000000 2 1");
+
+    QVERIFY2(vt->kittyKeyboardState().isEmpty(), qPrintable(vt->kittyKeyboardState()));
+    const QString text = readScreenText(session);
+    QVERIFY2(text.contains(QStringLiteral("FRESH_RECOVERED_PROMPT")), qPrintable(text));
+    QVERIFY2(!text.contains(QStringLiteral("ALT_SCREEN_TEXT")), qPrintable(text));
+    QVERIFY2(!text.contains(QStringLiteral("OLD_SCROLLBACK_LINE")), qPrintable(text));
+
+    // Also verify clear() resets pending capture state.
+    recovery.capturePaneHistory(0);
+    QVERIFY(recovery.isPendingCapture(0));
+    recovery.clear();
+    QVERIFY(!recovery.isPendingCapture(0));
+
+    paneManager.destroyAllPaneSessions();
 }
 
 QTEST_GUILESS_MAIN(TmuxPaneStateRecoveryTest)

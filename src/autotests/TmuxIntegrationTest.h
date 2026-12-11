@@ -153,6 +153,9 @@ private Q_SLOTS:
     void testSiblingWindowUnaffectedByReconnect();
     void testNamelessLaunchReconnectsViaLearnedSessionName();
     void testReconnectBannerHintsTtyPassword();
+    void testColdRestoreSixPanesAndDashWindowName();
+    void testPrefixPaletteShiftKeysAndEscapedBindings();
+    void testRshProcessUnregistersVirtualSession();
 
 private:
     QTemporaryDir m_tmuxTmpDir;

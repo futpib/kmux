@@ -26,8 +26,11 @@ Q_LOGGING_CATEGORY(KonsoleTmuxLayout, "konsole.tmux.layout", QtWarningMsg)
 namespace Konsole
 {
 
-// Assign final dimensions and absolute offsets in one top-down pass. The
-// last child absorbs a split-axis difference, matching tmux's layout rules.
+// Assign final dimensions and absolute offsets in one top-down pass.
+// Positive differences go to the last child (matching tmux). Negative
+// differences (shrinking/clamping) reduce children starting from the last
+// while keeping every child >= 1 so the serialized layout never overflows
+// parent bounds.
 static void applyLayoutBounds(TmuxLayoutNode &node, int width, int height, int x, int y)
 {
     node.width = width;
@@ -38,18 +41,35 @@ static void applyLayoutBounds(TmuxLayoutNode &node, int width, int height, int x
         return;
     }
     const bool horizontal = node.type == TmuxLayoutNodeType::HSplit;
-    int total = node.children.size() - 1;
+    const int n = node.children.size();
+    QList<int> extents;
+    extents.reserve(n);
+    int total = n - 1;
     for (const auto &child : std::as_const(node.children)) {
-        total += horizontal ? child.width : child.height;
+        const int ext = qMax(1, horizontal ? child.width : child.height);
+        extents.append(ext);
+        total += ext;
     }
-    const int difference = (horizontal ? width : height) - total;
-    int offset = 0;
-    for (auto &child : node.children) {
-        int extent = horizontal ? child.width : child.height;
-        if (&child == &node.children.last()) {
-            extent = qMax(1, extent + difference);
+    int difference = (horizontal ? width : height) - total;
+    if (difference > 0) {
+        extents.last() += difference;
+    } else if (difference < 0) {
+        int deficit = -difference;
+        for (int i = n - 1; i >= 0 && deficit > 0; --i) {
+            const int reducible = qMax(0, extents[i] - 1);
+            const int take = qMin(reducible, deficit);
+            extents[i] -= take;
+            deficit -= take;
         }
-        applyLayoutBounds(child, horizontal ? extent : width, horizontal ? height : extent, x + (horizontal ? offset : 0), y + (horizontal ? 0 : offset));
+    }
+    int offset = 0;
+    for (int i = 0; i < n; ++i) {
+        const int extent = extents[i];
+        applyLayoutBounds(node.children[i],
+                          horizontal ? extent : width,
+                          horizontal ? height : extent,
+                          x + (horizontal ? offset : 0),
+                          y + (horizontal ? 0 : offset));
         offset += extent + 1;
     }
 }
@@ -202,16 +222,35 @@ static void constrainSplitterToLayout(ViewSplitter *splitter, const TmuxLayoutNo
         return;
     }
 
-    // Compute the pixel size the layout needs. Add chrome (margin, scroll bar,
-    // header, hsl gutter) so the display has enough pixels to render every
-    // layout cell — without that, the splitter is pinned to layout*font, the
-    // display fills the splitter, contentRect = splitter - chrome, and the
-    // cells the display can actually paint shrink to layout - ceil(chrome/
-    // font). sendClientSize then re-advertises the full layout, layout-change
-    // pins again, the display loses another row/col, and so on.
-    QSize chrome = td->cellChromeSize();
-    int layoutPixelWidth = layout.width * fontWidth + chrome.width();
-    int layoutPixelHeight = layout.height * fontHeight + chrome.height();
+    // Compute the pixel size the layout needs, accounting for per-pane chrome
+    // and Qt splitter handles across nested splits.
+    const QSize chrome = td->cellChromeSize();
+    const int handleWidth = splitter->handleWidth();
+    auto layoutPixelSize = [&](auto &&self, const TmuxLayoutNode &node) -> QSize {
+        if (node.type == TmuxLayoutNodeType::Leaf || node.children.isEmpty()) {
+            return QSize(node.width * fontWidth + chrome.width(), node.height * fontHeight + chrome.height());
+        }
+        const bool horizontal = node.type == TmuxLayoutNodeType::HSplit;
+        int sumW = 0;
+        int sumH = 0;
+        int maxW = 0;
+        int maxH = 0;
+        for (const auto &child : node.children) {
+            const QSize childPx = self(self, child);
+            sumW += childPx.width();
+            sumH += childPx.height();
+            maxW = qMax(maxW, childPx.width());
+            maxH = qMax(maxH, childPx.height());
+        }
+        const int handles = qMax(0, node.children.size() - 1) * handleWidth;
+        if (horizontal) {
+            return QSize(sumW + handles, maxH);
+        }
+        return QSize(maxW, sumH + handles);
+    };
+    const QSize layoutPx = layoutPixelSize(layoutPixelSize, layout);
+    const int layoutPixelWidth = layoutPx.width();
+    const int layoutPixelHeight = layoutPx.height();
 
     // Compare with the page's available space
     QSize available = page->size();
@@ -330,8 +369,11 @@ int TmuxLayoutManager::applyLayout(int tabIndex, const TmuxLayoutNode &layout)
 bool TmuxLayoutManager::updateSplitterSizes(ViewSplitter *splitter, const TmuxLayoutNode &node, bool skipSizeUpdate)
 {
     if (node.type == TmuxLayoutNodeType::Leaf) {
+        if (splitter->count() != 1) {
+            return false;
+        }
         auto *display = ViewSplitter::terminalDisplayForWidget(splitter->widget(0));
-        if (splitter->count() != 1 || !display) {
+        if (!display || _paneManager->paneIdForDisplay(display) != node.paneId) {
             return false;
         }
         if (!skipSizeUpdate) {

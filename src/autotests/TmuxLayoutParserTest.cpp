@@ -8,6 +8,7 @@
 
 #include <QTest>
 
+#include "../tmux/TmuxLayoutManager.h"
 #include "../tmux/TmuxLayoutParser.h"
 
 using namespace Konsole;
@@ -232,6 +233,38 @@ void TmuxLayoutParserTest::testSerializeThreeChildSplit()
     QVERIFY(parsed.has_value());
     QString reserialized = TmuxLayoutParser::serialize(parsed.value());
     QCOMPARE(reserialized, result);
+}
+
+void TmuxLayoutParserTest::testResizeLayoutShrinkClampsWithoutOverflow()
+{
+    // 2 horizontal panes (90 + 29 + 1 separator = 120 cols) clamped down to 80 cols.
+    // Previously `difference = -40` was dumped exclusively onto the last child,
+    // clamping child 1 to width 1 while leaving child 0 at 90 (total 92 > 80!).
+    TmuxLayoutNode root;
+    root.type = TmuxLayoutNodeType::HSplit;
+    root.width = 120;
+    root.height = 40;
+
+    TmuxLayoutNode left;
+    left.type = TmuxLayoutNodeType::Leaf;
+    left.width = 90;
+    left.height = 40;
+    left.paneId = 0;
+
+    TmuxLayoutNode right;
+    right.type = TmuxLayoutNodeType::Leaf;
+    right.width = 29;
+    right.height = 40;
+    right.paneId = 1;
+
+    root.children = {left, right};
+    TmuxLayoutManager::resizeLayout(root, 80, 40);
+
+    QCOMPARE(root.width, 80);
+    QVERIFY(root.children[0].width >= 1);
+    QVERIFY(root.children[1].width >= 1);
+    QCOMPARE(root.children[0].width + 1 + root.children[1].width, 80);
+    QCOMPARE(root.children[1].xOffset, root.children[0].width + 1);
 }
 
 QTEST_GUILESS_MAIN(TmuxLayoutParserTest)

@@ -12,6 +12,7 @@
 #include <QList>
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QSize>
 #include <QTimer>
@@ -25,6 +26,7 @@ namespace Konsole
 {
 
 class Session;
+class TmuxFormatSpec;
 class TmuxGateway;
 class TmuxLayoutNode;
 class TmuxPaneManager;
@@ -45,6 +47,7 @@ public:
     void initialize();
     void cleanup();
     void sendClientSize();
+    bool shouldSuppressResize() const;
     // Swap the control-mode transport after a drop. Keeps pane sessions, the
     // learned session name, and hide/showOnlyWindow restrictions so reconnect
     // can reattach without closing the MainWindow or duplicating tabs.
@@ -160,6 +163,10 @@ public:
     void showOnlyWindow(int windowId);
 
     TmuxGateway *gateway() const;
+    ViewManager *viewManager() const
+    {
+        return _viewManager;
+    }
 
     // Prefix key + bindings, populated asynchronously after attach. Emits
     // prefixBindingsChanged() when (re-)loaded so UI can bind the shortcut.
@@ -198,8 +205,9 @@ private:
     void identifyControlClient();
     void maybeReplayClientSizes();
     void setState(State newState);
-    bool shouldSuppressResize() const;
     bool isWindowVisible(int windowId) const;
+    bool isPaneOwnedByOtherWindow(int paneId, int excludedWindowId) const;
+    void applyZoomStateFromVisibleLayout(int windowId, const QString &visibleLayout, bool zoomed);
     static bool parseListWindowsLine(const QString &line, int &windowId, int &windowIndex, QString &windowName, QString &layout);
 
     void applyWindowLayout(int windowId, const TmuxLayoutNode &layout);
@@ -218,7 +226,7 @@ private:
     void refreshWorkspaceSnapshot();
     void sendWorkspaceSnapshotQuery();
     void resetWorkspaceSnapshotQuery();
-    void handleListWindowsResponse(bool success, const QString &response);
+    void handleListWindowsResponse(bool success, const QString &response, const TmuxFormatSpec &spec);
     void removeStaleWindowsAndPanes(const QSet<int> &newWindowIds, const QSet<int> &newPaneIds);
     void queryPrefixBindings();
     // Enable tmux control-mode flow control (pause-after) so a suspended/stalled
@@ -227,7 +235,7 @@ private:
     void pauseUnownedPane(int paneId);
     void connectGatewaySignals();
 
-    TmuxGateway *_gateway;
+    QPointer<TmuxGateway> _gateway;
     ViewManager *_viewManager;
 
     TmuxPaneManager *_paneManager;

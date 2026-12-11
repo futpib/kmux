@@ -9,6 +9,7 @@
 
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QSize>
 #include <QTimer>
 
@@ -38,7 +39,9 @@ public:
     void setWindowSize(int windowId, int cols, int lines);
 
 private:
-    TmuxGateway *_gateway;
+    void sendClientSizeInternal(bool ignoreSuppression);
+
+    QPointer<TmuxGateway> _gateway;
     TmuxController *_controller;
     TmuxPaneManager *_paneManager;
     TmuxLayoutManager *_layoutManager;

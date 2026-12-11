@@ -24,6 +24,7 @@ private Q_SLOTS:
     void testParseSerializeRoundtrip();
     void testParseSerializeRoundtrip_data();
     void testSerializeThreeChildSplit();
+    void testResizeLayoutShrinkClampsWithoutOverflow();
 };
 }
 

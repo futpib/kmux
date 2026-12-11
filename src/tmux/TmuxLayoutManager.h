@@ -12,6 +12,8 @@
 #include <QObject>
 #include <QSize>
 
+#include "konsoleprivate_export.h"
+
 namespace Konsole
 {
 
@@ -21,7 +23,7 @@ class TmuxPaneManager;
 class ViewManager;
 class ViewSplitter;
 
-class TmuxLayoutManager : public QObject
+class KONSOLEPRIVATE_EXPORT TmuxLayoutManager : public QObject
 {
     Q_OBJECT
 public:

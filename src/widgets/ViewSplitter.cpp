@@ -552,7 +552,10 @@ void ViewSplitter::setMaximizedTerminal(TerminalDisplay *display)
 {
     auto topLevelSplitter = getToplevelSplitter();
     if (topLevelSplitter->m_terminalMaximized) {
-        return;
+        if (display->isVisibleTo(topLevelSplitter)) {
+            return;
+        }
+        topLevelSplitter->clearMaximized();
     }
     topLevelSplitter->m_terminalMaximized = true;
     display->setExpandedMode(true);

@@ -106,35 +106,45 @@ void createPane(const QPointer<TmuxGateway> &gateway, int targetPaneId, const QS
         callback(-1);
         return;
     }
-    auto send = [gateway, targetPaneId, callback](const QString &cwd, bool allowFallback) mutable {
+    auto sendSplit = [gateway, targetPaneId](const QString &cwd, bool horizontal, std::function<void(int)> done) {
         TmuxCommand command(QStringLiteral("split-window"));
         command.flag(QStringLiteral("-d")).flag(QStringLiteral("-P")).format(QStringLiteral("#{pane_id}")).paneTarget(targetPaneId);
+        if (horizontal) {
+            command.flag(QStringLiteral("-h"));
+        }
         if (!cwd.isEmpty()) {
             command.flag(QStringLiteral("-c")).singleQuotedArg(cwd);
         }
-        gateway->sendCommand(command, [gateway, targetPaneId, cwd, allowFallback, callback](bool success, const QString &response) mutable {
+        gateway->sendCommand(command, [done = std::move(done)](bool success, const QString &response) mutable {
             const QString paneToken = response.trimmed();
             bool paneOk = false;
             const int paneId = paneToken.startsWith(QLatin1Char('%')) ? paneToken.mid(1).toInt(&paneOk) : -1;
-            if (success && paneOk) {
-                callback(paneId);
-                return;
-            }
-            if (allowFallback && !cwd.isEmpty() && gateway) {
-                TmuxCommand fallback(QStringLiteral("split-window"));
-                fallback.flag(QStringLiteral("-d")).flag(QStringLiteral("-P")).format(QStringLiteral("#{pane_id}")).paneTarget(targetPaneId);
-                gateway->sendCommand(fallback, [callback](bool fallbackSuccess, const QString &fallbackResponse) mutable {
-                    const QString fallbackToken = fallbackResponse.trimmed();
-                    bool fallbackOk = false;
-                    const int fallbackPaneId = fallbackToken.startsWith(QLatin1Char('%')) ? fallbackToken.mid(1).toInt(&fallbackOk) : -1;
-                    callback(fallbackSuccess && fallbackOk ? fallbackPaneId : -1);
-                });
-                return;
-            }
-            callback(-1);
+            done(success && paneOk ? paneId : -1);
         });
     };
-    send(directory, true);
+
+    // Try vertical split with cwd, then horizontal split with cwd (in case
+    // pane height is already small), then fall back without cwd if the saved
+    // directory disappeared while the machine was off.
+    sendSplit(directory, false, [gateway, sendSplit, directory, callback](int paneId) mutable {
+        if (paneId >= 0 || !gateway) {
+            callback(paneId);
+            return;
+        }
+        sendSplit(directory, true, [gateway, sendSplit, directory, callback](int hPaneId) mutable {
+            if (hPaneId >= 0 || directory.isEmpty() || !gateway) {
+                callback(hPaneId);
+                return;
+            }
+            sendSplit(QString(), false, [gateway, sendSplit, callback](int fallbackV) mutable {
+                if (fallbackV >= 0 || !gateway) {
+                    callback(fallbackV);
+                    return;
+                }
+                sendSplit(QString(), true, callback);
+            });
+        });
+    });
 }
 
 using CreatedWindowCallback = std::function<void(int, int)>;
@@ -245,6 +255,16 @@ void addRestoredPanes(const std::shared_ptr<ColdRestoreOperation> &operation,
                        return;
                    }
                    newPaneIds->append(paneId);
+                   if (nextPane + 1 < savedWindow.panes.size() && operation->gateway) {
+                       // Rebalance into a tiled grid between splits so restoring
+                       // windows with 5+ panes at tmux's default 80x24 never hits
+                       // "create pane failed: pane too small".
+                       operation->gateway->sendCommand(TmuxCommand(QStringLiteral("select-layout")).windowTarget(windowId).arg(QStringLiteral("tiled")),
+                                                       [operation, savedWindow, windowId, newPaneIds, nextPane](bool, const QString &) {
+                                                           addRestoredPanes(operation, savedWindow, windowId, newPaneIds, nextPane + 1);
+                                                       });
+                       return;
+                   }
                    addRestoredPanes(operation, savedWindow, windowId, newPaneIds, nextPane + 1);
                });
 }
@@ -275,10 +295,11 @@ void restoreWindowContents(const std::shared_ptr<ColdRestoreOperation> &operatio
         startPanes();
         return;
     }
-    operation->gateway->sendCommand(TmuxCommand(QStringLiteral("rename-window")).windowTarget(windowId).singleQuotedArg(savedWindow.name),
-                                    [startPanes = std::move(startPanes)](bool, const QString &) mutable {
-                                        startPanes();
-                                    });
+    operation->gateway->sendCommand(
+        TmuxCommand(QStringLiteral("rename-window")).windowTarget(windowId).flag(QStringLiteral("--")).singleQuotedArg(savedWindow.name),
+        [startPanes = std::move(startPanes)](bool, const QString &) mutable {
+            startPanes();
+        });
 }
 
 void restoreNextWindow(const std::shared_ptr<ColdRestoreOperation> &operation)
@@ -444,6 +465,9 @@ void TmuxController::executePrefixCommand(const QString &command)
     if (_activePaneId >= 0) {
         _paneManager->invalidatePaneMode(_activePaneId);
     }
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(command), [this](bool, const QString &) {
         _paneManager->queryPaneTitleInfo();
     });
@@ -457,8 +481,10 @@ void TmuxController::rebindGateway(TmuxGateway *gateway)
         disconnect(_gateway, nullptr, _paneManager, nullptr);
     }
     _gateway = gateway;
-    _staleControlClientName = _controlClientName;
-    _controlClientName.clear();
+    if (!_controlClientName.isEmpty()) {
+        _staleControlClientName = _controlClientName;
+        _controlClientName.clear();
+    }
     _controlClientQueryStarted = false;
     _staleControlClientHandled = false;
     _windowsInitializedAfterRebind = false;
@@ -471,6 +497,8 @@ void TmuxController::rebindGateway(TmuxGateway *gateway)
     _pausedOutputPanes.clear();
     _windowIndexSubscriptionEnabled = false;
     _explicitDetach = false;
+    _tabOrderSyncInFlight = false;
+    _tabOrderDirty = false;
     connectGatewaySignals();
 }
 
@@ -489,8 +517,26 @@ int TmuxController::restrictedWindowId() const
     return _restrictedWindowId;
 }
 
+namespace
+{
+TmuxFormatSpec listWindowsFormatSpec()
+{
+    return TmuxFormatSpec({
+        QStringLiteral("window_id"),
+        QStringLiteral("window_index"),
+        QStringLiteral("window_name"),
+        QStringLiteral("window_layout"),
+        QStringLiteral("window_visible_layout"),
+        QStringLiteral("window_zoomed_flag"),
+    });
+}
+} // namespace
+
 void TmuxController::initialize()
 {
+    if (!_gateway) {
+        return;
+    }
     resetWorkspaceSnapshotQuery();
     setState(State::Initializing);
 
@@ -501,10 +547,10 @@ void TmuxController::initialize()
     enableFlowControl();
     enableWindowIndexSubscription();
 
-    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows")).format(QStringLiteral("#{window_id} #{window_index} #{window_name} #{window_layout}")),
-                          [this](bool success, const QString &response) {
-                              handleListWindowsResponse(success, response);
-                          });
+    const TmuxFormatSpec windowsSpec = listWindowsFormatSpec();
+    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows")).format(windowsSpec), [this, windowsSpec](bool success, const QString &response) {
+        handleListWindowsResponse(success, response, windowsSpec);
+    });
 
     // Determine the currently active pane — tmux doesn't send an initial
     // %window-pane-changed on attach, so we have to ask. Scope to *our*
@@ -528,12 +574,12 @@ void TmuxController::initialize()
                           [this](bool success, const QString &response) {
                               if (!success)
                                   return;
-                              // Find the active pane. If we're restricted to a specific window
-                              // (detach-tab flow), pick the active pane within that window
-                              // instead — tmux's session-wide active window may be one we've
-                              // filtered out, and falling back to such a pane would land
-                              // _activePaneId on a hidden window we don't track panes for.
+                              // Find the active pane. Never pick a pane in a
+                              // window filtered out by _restrictedWindowId or
+                              // _hiddenWindows.
                               const QStringList lines = response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                              int fallbackPaneId = -1;
+                              int fallbackWinId = -1;
                               for (const QString &line : lines) {
                                   const QStringList parts = line.split(QLatin1Char(' '));
                                   if (parts.size() < 4)
@@ -541,27 +587,37 @@ void TmuxController::initialize()
                                   bool paneActive = parts[1].toInt() != 0;
                                   bool windowActive = parts[2].toInt() != 0;
                                   int winId = parts[3].startsWith(QLatin1Char('@')) ? parts[3].mid(1).toInt() : -1;
-
-                                  bool matches = false;
-                                  if (_restrictedWindowId >= 0) {
-                                      matches = paneActive && winId == _restrictedWindowId;
-                                  } else {
-                                      matches = paneActive && windowActive;
+                                  if (!shouldShowWindow(winId)) {
+                                      continue;
                                   }
+
+                                  QString paneStr = parts[0];
+                                  if (!paneStr.startsWith(QLatin1Char('%'))) {
+                                      continue;
+                                  }
+                                  const int paneId = paneStr.mid(1).toInt();
+                                  if (paneActive && fallbackPaneId < 0) {
+                                      fallbackPaneId = paneId;
+                                      fallbackWinId = winId;
+                                  }
+
+                                  bool matches = (_restrictedWindowId >= 0) ? (paneActive && winId == _restrictedWindowId) : (paneActive && windowActive);
                                   if (matches) {
-                                      QString paneStr = parts[0];
-                                      if (paneStr.startsWith(QLatin1Char('%'))) {
-                                          _activePaneId = paneStr.mid(1).toInt();
-                                          // Creating the tabs leaves the last one visible.
-                                          // Align both keyboard focus and prefix targeting
-                                          // with tmux's active pane on a fresh attachment.
-                                          const int tabIndex = tabIndexForWindow(winId);
-                                          if (auto *container = _viewManager->activeContainer(); container && tabIndex >= 0) {
-                                              container->setCurrentIndex(tabIndex, Qt::OtherFocusReason);
-                                              focusPane(_activePaneId);
-                                          }
+                                      _activePaneId = paneId;
+                                      const int tabIndex = tabIndexForWindow(winId);
+                                      if (auto *container = _viewManager->activeContainer(); container && tabIndex >= 0) {
+                                          container->setCurrentIndex(tabIndex, Qt::OtherFocusReason);
+                                          focusPane(_activePaneId);
                                       }
-                                      break;
+                                      return;
+                                  }
+                              }
+                              if (fallbackPaneId >= 0) {
+                                  _activePaneId = fallbackPaneId;
+                                  const int tabIndex = tabIndexForWindow(fallbackWinId);
+                                  if (auto *container = _viewManager->activeContainer(); container && tabIndex >= 0) {
+                                      container->setCurrentIndex(tabIndex, Qt::OtherFocusReason);
+                                      focusPane(_activePaneId);
                                   }
                               }
                           });
@@ -571,7 +627,7 @@ void TmuxController::initialize()
 
 void TmuxController::identifyControlClient()
 {
-    if (_controlClientQueryStarted) {
+    if (_controlClientQueryStarted || !_gateway) {
         return;
     }
     _controlClientQueryStarted = true;
@@ -587,7 +643,7 @@ void TmuxController::identifyControlClient()
                               _controlClientName = currentClientName;
                               const QString staleClientName = _staleControlClientName;
                               _staleControlClientName.clear();
-                              if (staleClientName.isEmpty() || staleClientName == currentClientName) {
+                              if (staleClientName.isEmpty() || staleClientName == currentClientName || !_gateway) {
                                   _staleControlClientHandled = true;
                                   maybeReplayClientSizes();
                                   return;
@@ -629,6 +685,12 @@ void TmuxController::requestNewWindow(const QString &directory, NewWindowPlaceme
 
 void TmuxController::requestNewWindow(const QString &directory, NewWindowCallback callback, NewWindowPlacement placement)
 {
+    if (!_gateway) {
+        if (callback) {
+            callback(-1);
+        }
+        return;
+    }
     TmuxCommand cmd(QStringLiteral("new-window"));
     // kmux keeps its tmux tabs in tmux window-index order. Anchor the new
     // window explicitly so tmux cannot reuse an earlier numeric gap and move
@@ -676,6 +738,12 @@ void TmuxController::requestNewWindow(const QString &directory, NewWindowCallbac
 
 void TmuxController::requestNewSession(NewSessionCallback callback)
 {
+    if (!_gateway) {
+        if (callback) {
+            callback(-1);
+        }
+        return;
+    }
     TmuxCommand cmd(QStringLiteral("new-session"));
     cmd.flag(QStringLiteral("-d")).flag(QStringLiteral("-P")).format(QStringLiteral("#{session_id}"));
     _gateway->sendCommand(cmd, [this, cb = std::move(callback)](bool success, const QString &response) {
@@ -701,6 +769,9 @@ void TmuxController::requestNewSession(NewSessionCallback callback)
 
 void TmuxController::requestSplitPane(int paneId, Qt::Orientation orientation, const QString &directory)
 {
+    if (!_gateway) {
+        return;
+    }
     QString direction = (orientation == Qt::Horizontal) ? QStringLiteral("-h") : QStringLiteral("-v");
     TmuxCommand cmd(QStringLiteral("split-window"));
     cmd.flag(direction).paneTarget(paneId);
@@ -712,21 +783,33 @@ void TmuxController::requestSplitPane(int paneId, Qt::Orientation orientation, c
 
 void TmuxController::requestClosePane(int paneId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("kill-pane")).paneTarget(paneId));
 }
 
 void TmuxController::requestCloseWindow(int windowId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("kill-window")).windowTarget(windowId));
 }
 
 void TmuxController::requestSwapPane(int srcPaneId, int dstPaneId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("swap-pane")).paneSource(srcPaneId).paneTarget(dstPaneId));
 }
 
 void TmuxController::requestMovePane(int srcPaneId, int dstPaneId, Qt::Orientation orientation, bool before)
 {
+    if (!_gateway) {
+        return;
+    }
     TmuxCommand cmd(QStringLiteral("move-pane"));
     cmd.paneSource(srcPaneId).paneTarget(dstPaneId);
     if (orientation == Qt::Horizontal) {
@@ -740,6 +823,9 @@ void TmuxController::requestMovePane(int srcPaneId, int dstPaneId, Qt::Orientati
 
 void TmuxController::requestClearHistory(Session *session)
 {
+    if (!_gateway) {
+        return;
+    }
     int paneId = _paneManager->paneIdForSession(session);
     if (paneId >= 0) {
         _gateway->sendCommand(TmuxCommand(QStringLiteral("clear-history")).paneTarget(paneId));
@@ -748,6 +834,9 @@ void TmuxController::requestClearHistory(Session *session)
 
 void TmuxController::requestClearHistoryAndReset(Session *session)
 {
+    if (!_gateway) {
+        return;
+    }
     int paneId = _paneManager->paneIdForSession(session);
     if (paneId >= 0) {
         // send-keys -R resets terminal state and C-l clears the visible screen,
@@ -759,48 +848,67 @@ void TmuxController::requestClearHistoryAndReset(Session *session)
 
 void TmuxController::requestToggleZoomPane(int paneId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("resize-pane")).flag(QStringLiteral("-Z")).paneTarget(paneId));
 }
 
 void TmuxController::requestBreakPane(int paneId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("break-pane")).paneSource(paneId));
 }
 
 void TmuxController::requestDetach()
 {
     _explicitDetach = true;
-    _gateway->detach();
+    if (_gateway) {
+        _gateway->detach();
+    }
 }
 
 void TmuxController::requestSelectWindow(int windowId)
 {
+    if (!_gateway) {
+        return;
+    }
     qCDebug(KonsoleTmuxController) << "[tree-switcher] requestSelectWindow @" << windowId;
     _gateway->sendCommand(TmuxCommand(QStringLiteral("select-window")).windowTarget(windowId));
 }
 
 void TmuxController::requestSelectPane(int paneId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("select-pane")).paneTarget(paneId));
-    // Update our cached active-pane id synchronously. Tmux sends back a
-    // %window-pane-changed notification when it processes the select-pane,
-    // but that's asynchronous over the bridge socket. Operations issued
-    // in the same gesture — most notably a split-pane right after a tab
-    // switch via ViewManager — would otherwise read the *old* pane and
-    // target it, sending the user's split into the previous tab. The
-    // commands queue in order on the gateway, so by the time tmux acts
-    // on a follow-up split-pane it will have already processed the
-    // select-pane and the cached id we wrote here matches reality.
-    _activePaneId = paneId;
+    // Update our cached active-pane id synchronously only when the pane belongs
+    // to a window shown by this controller (or isn't mapped yet). Targeting a
+    // hidden window's pane on a restricted controller would misdirect splits
+    // and send-prefix to an invisible pane.
+    const int winId = windowIdForPane(paneId);
+    if (winId < 0 || shouldShowWindow(winId)) {
+        _activePaneId = paneId;
+    }
 }
 
 void TmuxController::requestSwitchSession(int sessionId)
 {
+    if (!_gateway) {
+        return;
+    }
     _gateway->sendCommand(TmuxCommand(QStringLiteral("switch-client")).sessionTarget(sessionId));
 }
 
 void TmuxController::queryTree(TreeCallback callback)
 {
+    if (!_gateway) {
+        callback({}, {});
+        return;
+    }
     // Per-call boundary keeps user-controlled fields (session/window names,
     // pane titles) from shifting the schema if they happen to contain a tab
     // or newline byte.
@@ -851,7 +959,7 @@ void TmuxController::queryTree(TreeCallback callback)
                                       SessionDescriptor s;
                                       s.sessionId = sessionId;
                                       s.name = sessionName;
-                                      s.active = (sessionId == currentSessionId) || sessionAttached;
+                                      s.active = (currentSessionId >= 0) ? (sessionId == currentSessionId) : sessionAttached;
                                       sessionIndex[sessionId] = sessions.size();
                                       sessions.append(s);
                                   }
@@ -897,7 +1005,7 @@ int TmuxController::paneIdForSession(Session *session) const
 
 void TmuxController::enableFlowControl()
 {
-    if (_flowControlEnabled) {
+    if (_flowControlEnabled || !_gateway) {
         return;
     }
 
@@ -928,7 +1036,7 @@ void TmuxController::enableFlowControl()
 
 void TmuxController::enableWindowIndexSubscription()
 {
-    if (_windowIndexSubscriptionEnabled) {
+    if (_windowIndexSubscriptionEnabled || !_gateway) {
         return;
     }
     _windowIndexSubscriptionEnabled = true;
@@ -944,7 +1052,7 @@ void TmuxController::enableWindowIndexSubscription()
 
 void TmuxController::pauseUnownedPane(int paneId)
 {
-    if (_pausedOutputPanes.contains(paneId)) {
+    if (_pausedOutputPanes.contains(paneId) || !_gateway) {
         return;
     }
     _pausedOutputPanes.insert(paneId);
@@ -965,7 +1073,7 @@ void TmuxController::onPanePaused(int paneId)
     // everything up to the pause point and the link is healthy again. Resume the
     // pane and resync its current contents: a bare resumed stream would
     // otherwise paint onto a screen missing whatever was dropped.
-    if (_pausedOutputPanes.contains(paneId) || !_paneManager->hasPane(paneId)) {
+    if (_pausedOutputPanes.contains(paneId) || !_paneManager->hasPane(paneId) || !_gateway) {
         return;
     }
     const int windowId = windowIdForPane(paneId);
@@ -1063,6 +1171,7 @@ void TmuxController::restrictToWindowIndexes(const QList<int> &indexes)
     }
     const QSet<int> allowedIndexes(indexes.cbegin(), indexes.cend());
     const QList<int> visibleWindowIds = _windowToTabIndex.keys();
+    QList<int> toHide;
     for (int windowId : visibleWindowIds) {
         bool allowed = allowedIndexes.contains(_windowIndexes.value(windowId, -1));
         if (!_restoredWindowIds.isEmpty()) {
@@ -1075,8 +1184,17 @@ void TmuxController::restrictToWindowIndexes(const QList<int> &indexes)
             }
         }
         if (!allowed) {
-            hideWindow(windowId);
+            toHide.append(windowId);
         }
+    }
+    // Never hide every visible window — doing so empties the ViewManager and
+    // closes the MainWindow (e.g., if a detached window's saved index was closed
+    // externally before warm reattach).
+    if (toHide.size() >= visibleWindowIds.size()) {
+        return;
+    }
+    for (int windowId : toHide) {
+        hideWindow(windowId);
     }
 }
 
@@ -1211,9 +1329,17 @@ void TmuxController::restoreWorkspace(const TmuxWorkspaceSnapshot &snapshot, con
                 return;
             }
 
+            if (!guard || !_gateway) {
+                callback(WorkspaceRestoreResult::Failed, QStringLiteral("the tmux connection closed during workspace restore"));
+                return;
+            }
             _gateway->sendCommand(
                 TmuxCommand(QStringLiteral("show-options")).flag(QStringLiteral("-qv")).sessionTarget(_sessionId).arg(QLatin1String(restoredSourceOption)),
                 [this, guard, snapshot, launchToken, callback, resyncThenFinish, pollForPeerRestore](bool, const QString &markerResponse) {
+                    if (!guard || !_gateway) {
+                        callback(WorkspaceRestoreResult::Failed, QStringLiteral("the tmux connection closed during workspace restore"));
+                        return;
+                    }
                     const QString restoredSource = markerResponse.trimmed();
                     if (restoredSource == snapshotIdentity(snapshot)) {
                         resyncThenFinish(WorkspaceRestoreResult::ColdRestore, QString());
@@ -1227,6 +1353,10 @@ void TmuxController::restoreWorkspace(const TmuxWorkspaceSnapshot &snapshot, con
                     _gateway->sendCommand(
                         TmuxCommand(QStringLiteral("show-environment")).sessionTarget(_sessionId).arg(QLatin1String(restoreLaunchEnvironment)),
                         [this, guard, snapshot, launchToken, callback, resyncThenFinish, pollForPeerRestore](bool envSuccess, const QString &envResponse) {
+                            if (!guard || !_gateway) {
+                                callback(WorkspaceRestoreResult::Failed, QStringLiteral("the tmux connection closed during workspace restore"));
+                                return;
+                            }
                             const QString expectedEnvironment = QLatin1String(restoreLaunchEnvironment) + QLatin1Char('=') + launchToken;
                             if (!envSuccess || envResponse.trimmed() != expectedEnvironment) {
                                 // A sibling MainWindow may own the launch token for
@@ -1517,56 +1647,102 @@ void TmuxController::unhideWindow(int windowId)
         return;
     }
     _hiddenWindows.remove(windowId);
+    if (!_gateway) {
+        return;
+    }
 
     // List-windows for the target, apply layout to recreate the tab and
     // pane sessions, then trigger state recovery so the tmux-side pane
     // history gets replayed into the new kmux Sessions — otherwise the
     // reappeared tab starts empty despite tmux still holding the content.
-    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows"))
-                              .windowTarget(windowId)
-                              .format(QStringLiteral("#{window_id} #{window_index} #{window_name} #{window_layout}")),
-                          [this, windowId](bool success, const QString &response) {
-                              if (!success || response.isEmpty()) {
+    const TmuxFormatSpec windowsSpec = listWindowsFormatSpec();
+    const int expectedSessionId = _sessionId;
+    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows")).windowTarget(windowId).format(windowsSpec),
+                          [this, windowId, windowsSpec, expectedSessionId](bool success, const QString &response) {
+                              if (!success || response.isEmpty() || _sessionId != expectedSessionId || !shouldShowWindow(windowId)) {
                                   return;
                               }
-                              const QString windowIdPrefix = QStringLiteral("@") + QString::number(windowId) + QLatin1Char(' ');
-                              const QStringList lines = response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-                              QString line;
-                              for (const QString &l : lines) {
-                                  if (l.startsWith(windowIdPrefix)) {
-                                      line = l;
-                                      break;
-                                  }
-                              }
-                              if (line.isEmpty()) {
-                                  return;
-                              }
-                              int wId;
-                              int windowIndex;
-                              QString windowName;
-                              QString layout;
-                              if (!parseListWindowsLine(line, wId, windowIndex, windowName, layout)) {
-                                  return;
-                              }
-                              auto parsed = TmuxLayoutParser::parse(layout);
-                              if (!parsed.has_value()) {
-                                  return;
-                              }
-                              _windowIndexes[wId] = windowIndex;
-                              setState(State::ApplyingLayout);
-                              applyWindowLayout(wId, parsed.value());
-                              setState(State::Idle);
-
-                              _stateRecovery->queryPaneStates(wId);
-                              const QList<int> panesInWindow = _windowPanes.value(wId);
-                              for (int paneId : panesInWindow) {
-                                  if (_stateRecovery->isPendingCapture(paneId)) {
+                              for (const TmuxFormatSpec::Row &row : windowsSpec.parseRows(response)) {
+                                  const QString idToken = row.value(QStringLiteral("window_id"));
+                                  bool idOk = false;
+                                  const int wId = idToken.startsWith(QLatin1Char('@')) ? idToken.mid(1).toInt(&idOk) : -1;
+                                  if (!idOk || wId != windowId) {
                                       continue;
                                   }
-                                  _paneManager->suppressOutput(paneId);
-                                  _stateRecovery->capturePaneHistory(paneId);
+                                  bool idxOk = false;
+                                  const int windowIndex = row.value(QStringLiteral("window_index")).toInt(&idxOk);
+                                  if (!idxOk) {
+                                      return;
+                                  }
+                                  const QString layout = row.value(QStringLiteral("window_layout"));
+                                  const QString visibleLayout = row.value(QStringLiteral("window_visible_layout"));
+                                  const bool zoomed = row.value(QStringLiteral("window_zoomed_flag")) == QLatin1String("1");
+                                  auto parsed = TmuxLayoutParser::parse(layout);
+                                  if (!parsed.has_value()) {
+                                      return;
+                                  }
+                                  _windowIndexes[wId] = windowIndex;
+                                  _resizeCoordinator->setWindowSize(wId, parsed.value().width, parsed.value().height);
+                                  rememberPaneDimensions(_stateRecovery, parsed.value());
+                                  const State previousState = _state;
+                                  setState(State::ApplyingLayout);
+                                  applyWindowLayout(wId, parsed.value());
+                                  setState(previousState);
+                                  applyZoomStateFromVisibleLayout(wId, visibleLayout, zoomed);
+
+                                  _stateRecovery->queryPaneStates(wId);
+                                  const QList<int> panesInWindow = _windowPanes.value(wId);
+                                  for (int paneId : panesInWindow) {
+                                      if (_stateRecovery->isPendingCapture(paneId)) {
+                                          continue;
+                                      }
+                                      _paneManager->suppressOutput(paneId);
+                                      _stateRecovery->capturePaneHistory(paneId);
+                                  }
+                                  return;
                               }
                           });
+}
+
+bool TmuxController::isPaneOwnedByOtherWindow(int paneId, int excludedWindowId) const
+{
+    for (auto it = _windowPanes.constBegin(); it != _windowPanes.constEnd(); ++it) {
+        if (it.key() != excludedWindowId && it.value().contains(paneId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TmuxController::applyZoomStateFromVisibleLayout(int windowId, const QString &visibleLayout, bool zoomed)
+{
+    if (!zoomed) {
+        if (_zoomedWindows.remove(windowId)) {
+            clearMaximizeInWindow(windowId);
+        }
+        return;
+    }
+    _zoomedWindows.insert(windowId);
+    auto visibleParsed = TmuxLayoutParser::parse(visibleLayout);
+    if (!visibleParsed.has_value()) {
+        return;
+    }
+    std::function<int(const TmuxLayoutNode &)> findLeafPane = [&](const TmuxLayoutNode &node) -> int {
+        if (node.type == TmuxLayoutNodeType::Leaf) {
+            return node.paneId;
+        }
+        for (const auto &child : node.children) {
+            int id = findLeafPane(child);
+            if (id >= 0) {
+                return id;
+            }
+        }
+        return -1;
+    };
+    const int zoomedPaneId = findLeafPane(visibleParsed.value());
+    if (zoomedPaneId >= 0) {
+        maximizePaneInWindow(windowId, zoomedPaneId, QSize(visibleParsed->width, visibleParsed->height));
+    }
 }
 
 void TmuxController::showOnlyWindow(int windowId)
@@ -1603,7 +1779,7 @@ void TmuxController::applyWindowLayout(int windowId, const TmuxLayoutNode &layou
     QList<int> resumedPanes;
     for (int paneId : paneIds) {
         _paneManager->createPaneSession(paneId);
-        if (_pausedOutputPanes.remove(paneId)) {
+        if (_pausedOutputPanes.remove(paneId) && _gateway) {
             _paneManager->suppressOutput(paneId);
             _gateway->sendCommand(TmuxCommand(QStringLiteral("refresh-client"))
                                       .flag(QStringLiteral("-A"))
@@ -1624,12 +1800,25 @@ void TmuxController::applyWindowLayout(int windowId, const TmuxLayoutNode &layou
         scheduleTabOrderReconcile();
     }
 
-    // Destroy pane sessions for panes removed from this window
+    // Defer destruction of removed panes by one event-loop turn so back-to-back
+    // %layout-change notifications from cross-window swap-pane / join-pane /
+    // break-pane both update _windowPanes first, preserving live pane sessions
+    // that moved into another window.
     if (tabIndex >= 0) {
+        QList<int> removedPanes;
         for (int oldPaneId : oldPaneIds) {
-            if (!paneIds.contains(oldPaneId)) {
-                _paneManager->destroyPaneSession(oldPaneId);
+            if (!paneIds.contains(oldPaneId) && !isPaneOwnedByOtherWindow(oldPaneId, windowId)) {
+                removedPanes.append(oldPaneId);
             }
+        }
+        if (!removedPanes.isEmpty()) {
+            QTimer::singleShot(0, this, [this, removedPanes]() {
+                for (int oldPaneId : removedPanes) {
+                    if (windowIdForPane(oldPaneId) < 0) {
+                        _paneManager->destroyPaneSession(oldPaneId);
+                    }
+                }
+            });
         }
     }
 
@@ -1787,7 +1976,7 @@ void TmuxController::sendWorkspaceSnapshotQuery()
         });
 }
 
-void TmuxController::handleListWindowsResponse(bool success, const QString &response)
+void TmuxController::handleListWindowsResponse(bool success, const QString &response, const TmuxFormatSpec &spec)
 {
     if (!success || response.isEmpty()) {
         return;
@@ -1807,21 +1996,35 @@ void TmuxController::handleListWindowsResponse(bool success, const QString &resp
     // _state is already Initializing (which subsumes ApplyingLayout)
     QSet<int> newWindowIds;
     QSet<int> newPaneIds;
-    const QStringList lines = response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    for (const QString &line : lines) {
+    struct PendingZoom {
         int windowId;
-        int windowIndex;
-        QString windowName;
-        QString layout;
-        if (!parseListWindowsLine(line, windowId, windowIndex, windowName, layout)) {
+        QString visibleLayout;
+        bool zoomed;
+    };
+    QList<PendingZoom> pendingZooms;
+
+    for (const TmuxFormatSpec::Row &row : spec.parseRows(response)) {
+        const QString idToken = row.value(QStringLiteral("window_id"));
+        bool idOk = false;
+        const int windowId = idToken.startsWith(QLatin1Char('@')) ? idToken.mid(1).toInt(&idOk) : -1;
+        bool idxOk = false;
+        const int windowIndex = row.value(QStringLiteral("window_index")).toInt(&idxOk);
+        if (!idOk || windowId < 0 || !idxOk) {
             continue;
         }
+        const QString layout = row.value(QStringLiteral("window_layout"));
+        const QString visibleLayout = row.value(QStringLiteral("window_visible_layout"));
+        const bool zoomed = row.value(QStringLiteral("window_zoomed_flag")) == QLatin1String("1");
 
         auto parsed = TmuxLayoutParser::parse(layout);
         if (parsed.has_value()) {
             _windowIndexes[windowId] = windowIndex;
+            _resizeCoordinator->setWindowSize(windowId, parsed.value().width, parsed.value().height);
             rememberPaneDimensions(_stateRecovery, parsed.value());
             applyWindowLayout(windowId, parsed.value());
+            if (shouldShowWindow(windowId)) {
+                pendingZooms.append({windowId, visibleLayout, zoomed});
+            }
             newWindowIds.insert(windowId);
             collectPaneIds(parsed.value(), newPaneIds);
         }
@@ -1831,6 +2034,10 @@ void TmuxController::handleListWindowsResponse(bool success, const QString &resp
     // closed while detached). Done after applying the new layout so that
     // the view container is never empty during the transition.
     removeStaleWindowsAndPanes(newWindowIds, newPaneIds);
+
+    for (const PendingZoom &z : pendingZooms) {
+        applyZoomStateFromVisibleLayout(z.windowId, z.visibleLayout, z.zoomed);
+    }
 
     // Query pane state for each window before capturing history
     for (auto it = _windowPanes.constBegin(); it != _windowPanes.constEnd(); ++it) {
@@ -1893,23 +2100,39 @@ void TmuxController::onLayoutChanged(int windowId, const QString &layout, const 
         clearMaximizeInWindow(windowId);
     }
 
-    // While zoomed, skip layout apply — the pane is maximized locally and
-    // applying the full layout would re-apply setForcedSize, shrinking the
-    // zoomed display back to its tmux grid size.
+    // While zoomed, keep _windowPanes reconciled if background panes were
+    // added/killed, and re-apply the zoomed pane's full window grid without
+    // unzooming the splitter when only the window size or zoomed pane changed.
     if (zoomed && _zoomedWindows.contains(windowId)) {
-        // The visible layout contains the zoomed pane's full window grid.
-        // Keep it current when tmux resizes a window that is already zoomed.
-        const auto visible = TmuxLayoutParser::parse(visibleLayout);
-        if (visible.has_value() && visible->type == TmuxLayoutNodeType::Leaf) {
-            maximizePaneInWindow(windowId, visible->paneId, QSize(visible->width, visible->height));
+        if (parsed.has_value()) {
+            QList<int> newPaneIds;
+            std::function<void(const TmuxLayoutNode &)> collect = [&](const TmuxLayoutNode &node) {
+                if (node.type == TmuxLayoutNodeType::Leaf) {
+                    newPaneIds.append(node.paneId);
+                } else {
+                    for (const auto &child : node.children) {
+                        collect(child);
+                    }
+                }
+            };
+            collect(parsed.value());
+            if (newPaneIds != _windowPanes.value(windowId)) {
+                clearMaximizeInWindow(windowId);
+                const State previousState = _state;
+                setState(State::ApplyingLayout);
+                applyWindowLayout(windowId, parsed.value());
+                setState(previousState);
+            }
         }
+        applyZoomStateFromVisibleLayout(windowId, visibleLayout, true);
         return;
     }
 
     if (parsed.has_value()) {
+        const State previousState = _state;
         setState(State::ApplyingLayout);
         applyWindowLayout(windowId, parsed.value());
-        setState(State::Idle);
+        setState(previousState);
 
         // After applying a layout, (re-)focus the active pane if it belongs
         // to this window. This handles two cases:
@@ -1937,96 +2160,105 @@ void TmuxController::onLayoutChanged(int windowId, const QString &layout, const 
         // Entering zoom — the full layout was applied above (it contains all panes),
         // now maximize the zoomed pane using Konsole's local maximize.
         if (zoomed && !_zoomedWindows.contains(windowId)) {
-            _zoomedWindows.insert(windowId);
-            // Parse the visible layout to find which pane is zoomed
-            auto visibleParsed = TmuxLayoutParser::parse(visibleLayout);
-            if (visibleParsed.has_value()) {
-                std::function<int(const TmuxLayoutNode &)> findLeafPane = [&](const TmuxLayoutNode &node) -> int {
-                    if (node.type == TmuxLayoutNodeType::Leaf) {
-                        return node.paneId;
-                    }
-                    for (const auto &child : node.children) {
-                        int id = findLeafPane(child);
-                        if (id >= 0) {
-                            return id;
-                        }
-                    }
-                    return -1;
-                };
-                int zoomedPaneId = findLeafPane(visibleParsed.value());
-                if (zoomedPaneId >= 0) {
-                    maximizePaneInWindow(windowId, zoomedPaneId, QSize(visibleParsed->width, visibleParsed->height));
-                }
-            }
+            applyZoomStateFromVisibleLayout(windowId, visibleLayout, true);
         }
     }
 }
 
 void TmuxController::onWindowAdded(int windowId)
 {
-    if (_state == State::Initializing) {
+    if (_state == State::Initializing || !_gateway) {
         return;
     }
-    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows"))
-                              .windowTarget(windowId)
-                              .format(QStringLiteral("#{window_id} #{window_index} #{window_name} #{window_layout}")),
-                          [this, windowId](bool success, const QString &response) {
-                              if (!success || response.isEmpty()) {
+    const TmuxFormatSpec windowsSpec = listWindowsFormatSpec();
+    const int expectedSessionId = _sessionId;
+    _gateway->sendCommand(TmuxCommand(QStringLiteral("list-windows")).windowTarget(windowId).format(windowsSpec),
+                          [this, windowId, windowsSpec, expectedSessionId](bool success, const QString &response) {
+                              if (!success || response.isEmpty() || _sessionId != expectedSessionId) {
                                   return;
                               }
-                              // list-windows -t @<id> returns all windows in the session,
-                              // so find the line matching the requested window ID.
-                              QString windowIdPrefix = QStringLiteral("@") + QString::number(windowId) + QLatin1Char(' ');
-                              const QStringList lines = response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-                              QString line;
-                              for (const QString &l : lines) {
-                                  if (l.startsWith(windowIdPrefix)) {
-                                      line = l;
-                                      break;
+                              for (const TmuxFormatSpec::Row &row : windowsSpec.parseRows(response)) {
+                                  const QString idToken = row.value(QStringLiteral("window_id"));
+                                  bool idOk = false;
+                                  const int wId = idToken.startsWith(QLatin1Char('@')) ? idToken.mid(1).toInt(&idOk) : -1;
+                                  if (!idOk || wId != windowId) {
+                                      continue;
                                   }
-                              }
-                              if (line.isEmpty()) {
-                                  return;
-                              }
-                              int wId;
-                              int windowIndex;
-                              QString windowName;
-                              QString layout;
-                              if (!parseListWindowsLine(line, wId, windowIndex, windowName, layout)) {
-                                  return;
-                              }
-                              auto parsed = TmuxLayoutParser::parse(layout);
-                              if (parsed.has_value()) {
-                                  _windowIndexes[wId] = windowIndex;
-                                  setState(State::ApplyingLayout);
-                                  applyWindowLayout(wId, parsed.value());
-                                  setState(State::Idle);
+                                  bool idxOk = false;
+                                  const int windowIndex = row.value(QStringLiteral("window_index")).toInt(&idxOk);
+                                  if (!idxOk) {
+                                      return;
+                                  }
+                                  const QString layout = row.value(QStringLiteral("window_layout"));
+                                  const QString visibleLayout = row.value(QStringLiteral("window_visible_layout"));
+                                  const bool zoomed = row.value(QStringLiteral("window_zoomed_flag")) == QLatin1String("1");
+                                  auto parsed = TmuxLayoutParser::parse(layout);
+                                  if (parsed.has_value()) {
+                                      // Identify panes that didn't already exist so we can
+                                      // recover any initial output / linked-window history
+                                      // missed during the async list-windows RTT.
+                                      QSet<int> existedBefore;
+                                      for (int existingPaneId : _paneManager->allPaneIds()) {
+                                          existedBefore.insert(existingPaneId);
+                                      }
+                                      _windowIndexes[wId] = windowIndex;
+                                      _resizeCoordinator->setWindowSize(wId, parsed.value().width, parsed.value().height);
+                                      rememberPaneDimensions(_stateRecovery, parsed.value());
+                                      const State previousState = _state;
+                                      setState(State::ApplyingLayout);
+                                      applyWindowLayout(wId, parsed.value());
+                                      setState(previousState);
+                                      if (shouldShowWindow(wId)) {
+                                          applyZoomStateFromVisibleLayout(wId, visibleLayout, zoomed);
+                                          QList<int> freshPanes;
+                                          for (int paneId : _windowPanes.value(wId)) {
+                                              if (!existedBefore.contains(paneId) && !_stateRecovery->isPendingCapture(paneId)) {
+                                                  freshPanes.append(paneId);
+                                              }
+                                          }
+                                          if (!freshPanes.isEmpty()) {
+                                              _stateRecovery->queryPaneStates(wId);
+                                              for (int paneId : freshPanes) {
+                                                  _paneManager->suppressOutput(paneId);
+                                                  _stateRecovery->capturePaneHistory(paneId);
+                                              }
+                                          }
+                                      }
 
-                                  // applyWindowLayout makes a newly-added tab visible. Keep
-                                  // tmux's active window in sync before advertising its size:
-                                  // with multiple attached clients, window-size=latest ignores
-                                  // a per-window size until one client has selected a window
-                                  // created detached by an external process.
-                                  if (isWindowVisible(wId)) {
-                                      requestSelectWindow(wId);
-                                      _resizeCoordinator->sendClientSize();
+                                      // applyWindowLayout makes a newly-added tab visible. Keep
+                                      // tmux's active window in sync before advertising its size:
+                                      // with multiple attached clients, window-size=latest ignores
+                                      // a per-window size until one client has selected a window
+                                      // created detached by an external process.
+                                      if (isWindowVisible(wId)) {
+                                          if (_windowPanes.value(wId).contains(_activePaneId)) {
+                                              focusPane(_activePaneId);
+                                          }
+                                          requestSelectWindow(wId);
+                                          _resizeCoordinator->sendClientSize();
+                                      }
                                   }
+                                  return;
                               }
                           });
 }
 
 void TmuxController::onWindowClosed(int windowId)
 {
-    // Destroy pane sessions for this window
+    // Destroy pane sessions for this window unless another window now owns them
+    // (e.g., cross-window join-pane / swap-pane).
     if (_windowPanes.contains(windowId)) {
         const QList<int> panes = _windowPanes[windowId];
         for (int paneId : panes) {
-            _paneManager->destroyPaneSession(paneId);
+            if (!isPaneOwnedByOtherWindow(paneId, windowId)) {
+                _paneManager->destroyPaneSession(paneId);
+            }
         }
     }
     _windowToTabIndex.remove(windowId);
     _windowIndexes.remove(windowId);
     _windowPanes.remove(windowId);
+    _zoomedWindows.remove(windowId);
     rebuildWindowToTabIndex();
 }
 
@@ -2140,8 +2372,17 @@ void TmuxController::clearMaximizeInWindow(int windowId)
 
 void TmuxController::onSessionChanged(int sessionId, const QString &name)
 {
+    const bool switchingSessions = (_sessionId >= 0 && _sessionId != sessionId);
     _sessionId = sessionId;
     _sessionName = name;
+    if (switchingSessions) {
+        // Window restrictions and hidden/zoomed window sets belong to the
+        // previous session. Keeping _restrictedWindowId across a session switch
+        // would filter out every window of the new session and close the window.
+        _restrictedWindowId = -1;
+        _hiddenWindows.clear();
+        _zoomedWindows.clear();
+    }
     // tmux resets per-client output offsets when switching sessions.
     _pausedOutputPanes.clear();
     // Don't tear down old windows/panes before the new session's are in place:
@@ -2189,7 +2430,7 @@ void TmuxController::onSessionWindowChanged(int sessionId, int windowId)
     int tabIndex = tabIndexForWindow(windowId);
     if (auto *container = _viewManager->activeContainer(); container && tabIndex >= 0) {
         container->setCurrentIndex(tabIndex, Qt::OtherFocusReason);
-        if (auto *splitter = qobject_cast<ViewSplitter *>(container->currentWidget())) {
+        if (auto *splitter = container->viewSplitterAt(tabIndex)) {
             if (TerminalDisplay *td = splitter->activeTerminalDisplay()) {
                 td->setFocus(Qt::OtherFocusReason);
             }
@@ -2197,18 +2438,31 @@ void TmuxController::onSessionWindowChanged(int sessionId, int windowId)
         qCDebug(KonsoleTmuxController) << "onSessionWindowChanged: switched Konsole tab to" << tabIndex
                                        << "for tmux window @" << windowId;
     }
+    if (!_gateway) {
+        return;
+    }
     // Query the active pane of the new window so our _activePaneId stays
     // in sync, then focus its TerminalDisplay (now visible because the
     // tab swap above brought its parent tab forward).
+    const int expectedSessionId = _sessionId;
     _gateway->sendCommand(TmuxCommand(QStringLiteral("list-panes")).windowTarget(windowId).format(QStringLiteral("#{pane_id} #{pane_active}")),
-                          [this, windowId](bool success, const QString &response) {
-                              if (!success)
+                          [this, windowId, expectedSessionId](bool success, const QString &response) {
+                              if (!success || _sessionId != expectedSessionId)
                                   return;
-                              // The window may have been hidden between the
-                              // notification and this async reply; don't adopt
-                              // its pane if we no longer show it.
-                              if (!shouldShowWindow(windowId))
+                              // The window may have been hidden or switched away
+                              // from between the notification and this async reply;
+                              // don't steal focus to an existing background tab.
+                              // Note: tmux emits %session-window-changed before
+                              // %window-add for newly created windows, so if the
+                              // tab does not exist yet (tabIndex < 0), still record
+                              // _activePaneId for when onWindowAdded creates it.
+                              if (!shouldShowWindow(windowId)) {
                                   return;
+                              }
+                              const bool tabExists = tabIndexForWindow(windowId) >= 0;
+                              if (tabExists && !isWindowVisible(windowId)) {
+                                  return;
+                              }
                               const QStringList lines = response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
                               for (const QString &line : lines) {
                                   const QStringList parts = line.split(QLatin1Char(' '));
@@ -2326,6 +2580,9 @@ void TmuxController::syncTmuxOrderFromTabs()
     // ones. tmux's -d preserves the source window as current, so use the active
     // window as the source whenever it participates in a swap. If it does not
     // participate, omit -d and tmux leaves the current winlink untouched.
+    if (!_gateway) {
+        return;
+    }
     _tabOrderSyncInFlight = true;
     for (int i = 0; i < swaps.size(); ++i) {
         auto [sourceWindowId, targetWindowId] = swaps.at(i);
@@ -2349,7 +2606,7 @@ void TmuxController::syncTmuxOrderFromTabs()
 void TmuxController::refreshWindowIndexesForTabSync()
 {
     const int requestedSessionId = _sessionId;
-    if (requestedSessionId < 0) {
+    if (requestedSessionId < 0 || !_gateway) {
         _tabOrderSyncInFlight = false;
         return;
     }
@@ -2523,9 +2780,28 @@ bool parseBindKeyLine(const QString &line, QString &keyToken, QString &command)
     if (key.isEmpty()) {
         return false;
     }
-    // tmux escapes some key glyphs with a leading backslash (e.g. \", \$, \%).
-    if (key.startsWith(QLatin1Char('\\')) && key.length() >= 2) {
-        key = key.mid(1);
+    // tmux formats key strings with args_escape(): tokens may be single-quoted
+    // ('...'), double-quoted ("M-;"), or contain backslash-escaped punctuation
+    // anywhere in the token (\", \$, \%, M-\;, C-\\). Unescape them so the
+    // token matches TmuxPrefixPalette::keyEventToTmuxToken().
+    if (key.length() >= 2 && key.startsWith(QLatin1Char('\'')) && key.endsWith(QLatin1Char('\''))) {
+        key = key.mid(1, key.length() - 2);
+    } else {
+        if (key.length() >= 2 && key.startsWith(QLatin1Char('"')) && key.endsWith(QLatin1Char('"'))) {
+            key = key.mid(1, key.length() - 2);
+        }
+        if (key.contains(QLatin1Char('\\'))) {
+            QString unescaped;
+            unescaped.reserve(key.length());
+            for (int i = 0; i < key.length(); ++i) {
+                if (key.at(i) == QLatin1Char('\\') && i + 1 < key.length()) {
+                    unescaped.append(key.at(++i));
+                } else {
+                    unescaped.append(key.at(i));
+                }
+            }
+            key = unescaped;
+        }
     }
     skipSpace();
     QString rest = line.mid(pos).trimmed();
@@ -2540,6 +2816,9 @@ bool parseBindKeyLine(const QString &line, QString &keyToken, QString &command)
 
 void TmuxController::queryPrefixBindings()
 {
+    if (!_gateway) {
+        return;
+    }
     // Query the prefix option and the binding table in parallel. Emit the
     // signal once both have landed so the shortcut and palette data are in
     // sync for consumers.
