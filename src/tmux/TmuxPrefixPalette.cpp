@@ -62,6 +62,12 @@ TmuxPrefixPalette::TmuxPrefixPalette(ViewManager *viewManager, TmuxController *c
             _prefixModifiers = combo.keyboardModifiers();
         }
         _prefixToken = _controller->prefixToken();
+        connect(_controller, &QObject::destroyed, this, [this]() {
+            closePalette(false);
+        });
+        connect(_controller, &TmuxController::detached, this, [this]() {
+            closePalette(false);
+        });
     }
 
     // Filter the whole application (scoped to our window in eventFilter) rather
@@ -140,8 +146,8 @@ QString TmuxPrefixPalette::interceptedActionName(const QString &command)
         return {};
     }
     const QString rest = trimmed.mid(QLatin1String("choose-tree").size());
-    const bool wantsSessions = rest.contains(QRegularExpression(QStringLiteral("(^|\\s)-\\w*s\\b")));
-    const bool wantsWindows = rest.contains(QRegularExpression(QStringLiteral("(^|\\s)-\\w*w\\b")));
+    const bool wantsSessions = rest.contains(QRegularExpression(QStringLiteral("(^|\\s)-\\w*s\\w*\\b")));
+    const bool wantsWindows = rest.contains(QRegularExpression(QStringLiteral("(^|\\s)-\\w*w\\w*\\b")));
     if (wantsSessions) {
         return QStringLiteral("tmux-tree-switcher-sessions");
     }
@@ -181,9 +187,11 @@ void TmuxPrefixPalette::closePalette(bool restoreTerminalFocus)
     qApp->removeEventFilter(this);
     hide();
     if (restoreTerminalFocus && _viewManager) {
-        if (auto *splitter = _viewManager->activeContainer()->activeViewSplitter()) {
-            if (auto *display = splitter->activeTerminalDisplay()) {
-                display->setFocus(Qt::OtherFocusReason);
+        if (auto *container = _viewManager->activeContainer()) {
+            if (auto *splitter = container->activeViewSplitter()) {
+                if (auto *display = splitter->activeTerminalDisplay()) {
+                    display->setFocus(Qt::OtherFocusReason);
+                }
             }
         }
     }
@@ -276,8 +284,10 @@ QString TmuxPrefixPalette::keyEventToTmuxToken(const QKeyEvent *event)
     const Qt::KeyboardModifiers mods = event->modifiers();
     const bool ctrl = (mods & Qt::ControlModifier) != 0;
     const bool alt = (mods & Qt::AltModifier) != 0;
+    const bool shift = (mods & Qt::ShiftModifier) != 0;
 
     QString base;
+    bool isSpecialKey = true;
 
     switch (key) {
     case Qt::Key_Up:
@@ -316,6 +326,11 @@ QString TmuxPrefixPalette::keyEventToTmuxToken(const QKeyEvent *event)
     case Qt::Key_Tab:
         base = QStringLiteral("Tab");
         break;
+    case Qt::Key_Backtab:
+        // Shift+Tab is tmux's BTab (which already encodes Shift).
+        base = QStringLiteral("BTab");
+        isSpecialKey = false;
+        break;
     case Qt::Key_Space:
         base = QStringLiteral("Space");
         break;
@@ -332,6 +347,7 @@ QString TmuxPrefixPalette::keyEventToTmuxToken(const QKeyEvent *event)
     }
 
     if (base.isEmpty()) {
+        isSpecialKey = false;
         // Printable character. Prefer event->text() so shifted glyphs
         // (e.g. `!`, `%`) come through; tmux tokens are glyph-sensitive.
         const QString text = event->text();
@@ -352,6 +368,9 @@ QString TmuxPrefixPalette::keyEventToTmuxToken(const QKeyEvent *event)
     }
     if (alt) {
         token += QStringLiteral("M-");
+    }
+    if (shift && isSpecialKey) {
+        token += QStringLiteral("S-");
     }
     token += base;
     return token;

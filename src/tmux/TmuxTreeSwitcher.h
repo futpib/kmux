@@ -8,6 +8,7 @@
 #define TMUXTREESWITCHER_H
 
 #include <QFrame>
+#include <QPointer>
 
 #include "konsoleprivate_export.h"
 
@@ -61,11 +62,12 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
+    void closeSwitcher(bool restoreTerminalFocus = true);
     void reselectFirst();
     void applyInitialExpansion();
 
     ViewManager *_viewManager;
-    TmuxController *_controller;
+    QPointer<TmuxController> _controller;
     QLineEdit *_inputLine;
     QTreeView *_treeView;
     TmuxTreeModel *_model = nullptr;

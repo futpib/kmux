@@ -13,6 +13,9 @@ QStringList sshCommand(const SSHConfigurationData &data)
 {
     QStringList command = {QStringLiteral("ssh")};
     if (data.useSshConfig) {
+        if (data.name.startsWith(QLatin1Char('-'))) {
+            command << QStringLiteral("--");
+        }
         command << data.name;
         return command;
     }
@@ -27,6 +30,9 @@ QStringList sshCommand(const SSHConfigurationData &data)
     QString destination = data.host;
     if (!data.username.isEmpty()) {
         destination.prepend(data.username + QLatin1Char('@'));
+    }
+    if (destination.startsWith(QLatin1Char('-'))) {
+        command << QStringLiteral("--");
     }
     command << destination;
     return command;

@@ -493,7 +493,10 @@ void TerminalDisplay::updateImage()
     // can simply be moved up or down
     // disable this shortcut for transparent konsole with scaled pixels, otherwise we get rendering artifacts, see BUG 350651
     if (!(WindowSystemInfo::HAVE_TRANSPARENCY && (qApp->devicePixelRatio() > 1.0)) && _wallpaper->isNull() && !_searchBar->isVisible()) {
-        if (!((_readOnlyMessageWidget != nullptr) && _readOnlyMessageWidget->isVisible())) {
+        const bool hasOverlayBanner = ((_readOnlyMessageWidget != nullptr) && _readOnlyMessageWidget->isVisible())
+            || ((_tmuxUnresponsiveMessageWidget != nullptr) && _tmuxUnresponsiveMessageWidget->isVisible())
+            || ((_tmuxModeMessageWidget != nullptr) && _tmuxModeMessageWidget->isVisible());
+        if (!hasOverlayBanner) {
             // hide terminal size label to prevent it being scrolled and show again after scroll
             const bool viewResizeWidget = (_resizeWidget != nullptr) && _resizeWidget->isVisible();
             if (viewResizeWidget) {
@@ -1149,6 +1152,10 @@ void TerminalDisplay::resizeEvent(QResizeEvent *event)
 
 void TerminalDisplay::propagateSize()
 {
+    // Clear forced grid dimensions when font/scrollbar/margin metrics change
+    // so calcGeometry() recomputes from widget pixels and tmux can resize.
+    _forcedColumns = 0;
+    _forcedLines = 0;
     if (_image != nullptr) {
         updateImageSize();
     }
@@ -1943,7 +1950,7 @@ void TerminalDisplay::wheelEvent(QWheelEvent *ev)
         QList<TerminalDisplay *> targets;
         if (_sessionController && _sessionController->session()
             && _sessionController->session()->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
-            if (auto *splitter = qobject_cast<ViewSplitter *>(parentWidget())) {
+            if (auto *splitter = ViewSplitter::parentSplitterForDisplay(this)) {
                 targets = splitter->getToplevelSplitter()->findChildren<TerminalDisplay *>();
             }
         }

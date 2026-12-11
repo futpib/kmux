@@ -1166,9 +1166,29 @@ void MainWindow::saveProperties(KConfigGroup &group)
         restoreState.visibleWindowIndexes = bridge->controller()->visibleWindowIndexes();
         restoreState.activeWindowIndex = bridge->controller()->activeWindowIndex();
         restoreState.workspace = bridge->controller()->workspaceSnapshot();
-        if (restoreState.visibleWindowIndexes.isEmpty()) {
+        if (restoreState.workspace.isValid()) {
+            // Reconcile visible/active indexes with the last completed
+            // workspace snapshot so a KDE session save triggered within the
+            // 2-second snapshot throttle after opening/reordering a tab keeps
+            // the valid snapshot instead of discarding all reboot state.
+            QSet<int> snapshotIndexes;
             for (const TmuxWindowSnapshot &window : restoreState.workspace.windows) {
-                restoreState.visibleWindowIndexes.append(window.index);
+                snapshotIndexes.insert(window.index);
+            }
+            QList<int> filteredVisible;
+            for (int idx : std::as_const(restoreState.visibleWindowIndexes)) {
+                if (snapshotIndexes.contains(idx)) {
+                    filteredVisible.append(idx);
+                }
+            }
+            if (filteredVisible.isEmpty()) {
+                for (const TmuxWindowSnapshot &window : restoreState.workspace.windows) {
+                    filteredVisible.append(window.index);
+                }
+            }
+            restoreState.visibleWindowIndexes = filteredVisible;
+            if (!restoreState.visibleWindowIndexes.contains(restoreState.activeWindowIndex)) {
+                restoreState.activeWindowIndex = restoreState.visibleWindowIndexes.first();
             }
         }
         if (restoreState.isValid()) {
@@ -1662,12 +1682,12 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                 // Persist the Hidden flag per toolbar, independent of
                 // QMainWindow::saveState()'s State= blob (which is fragile
                 // for toolbars added after setupGUI — see createContainer).
-                // Skip while we're driving visibility programmatically so
-                // restoreState/Show-during-restore doesn't clobber the
-                // user's saved preference.
-                if (!_suppressToolbarHiddenWrites) {
+                // Skip while we're driving visibility programmatically, or
+                // when QEvent::Hide arrives because the MainWindow itself was
+                // minimized/hidden (in which case bar->isHidden() stays false).
+                if (!_suppressToolbarHiddenWrites && (event->type() == QEvent::Show || bar->isHidden())) {
                     KConfigGroup tbGroup = g.group(QStringLiteral("Toolbar ") + bar->objectName());
-                    tbGroup.writeEntry("Hidden", event->type() == QEvent::Hide);
+                    tbGroup.writeEntry("Hidden", bar->isHidden());
                     tbGroup.sync();
                 }
             } else {

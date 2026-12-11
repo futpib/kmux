@@ -9,6 +9,7 @@
 
 #include <QFrame>
 #include <QList>
+#include <QPointer>
 #include <QString>
 
 #include "konsoleprivate_export.h"
@@ -85,7 +86,7 @@ private:
     static QString interceptedActionName(const QString &command);
 
     ViewManager *_viewManager;
-    TmuxController *_controller;
+    QPointer<TmuxController> _controller;
     QList<TmuxPrefixBinding> _bindings;
 
     // The prefix key, cached from the controller at construction, used to detect

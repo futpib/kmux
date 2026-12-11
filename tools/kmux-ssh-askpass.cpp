@@ -27,9 +27,19 @@ int main(int argc, char *argv[])
     KLocalizedString::setApplicationDomain("kmux");
 
     const QString prompt = argc > 1 ? QString::fromLocal8Bit(argv[1]) : i18n("SSH authentication requested");
+    const QString promptType = qEnvironmentVariable("SSH_ASKPASS_PROMPT").trimmed().toLower();
     QTextStream output(stdout);
 
-    if (isConfirmationPrompt(prompt)) {
+    if (promptType == QLatin1String("none")) {
+        // OpenSSH uses SSH_ASKPASS_PROMPT=none for non-interactive status
+        // notifications (e.g. "Confirm user presence for key ED25519-SK")
+        // and terminates askpass once the hardware action completes.
+        QMessageBox box(QMessageBox::Information, i18nc("@title:window", "SSH Authentication"), prompt, QMessageBox::Ok);
+        box.exec();
+        return 0;
+    }
+
+    if (promptType == QLatin1String("confirm") || isConfirmationPrompt(prompt)) {
         const auto answer =
             QMessageBox::question(nullptr, i18nc("@title:window", "SSH Host Verification"), prompt, QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes) {

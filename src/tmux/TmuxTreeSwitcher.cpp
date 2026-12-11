@@ -10,7 +10,9 @@
 #include "TmuxTreeModel.h"
 
 #include "ViewManager.h"
+#include "terminalDisplay/TerminalDisplay.h"
 #include "widgets/ViewContainer.h"
+#include "widgets/ViewSplitter.h"
 
 #include <KFuzzyMatcher>
 #include <KLocalizedString>
@@ -83,6 +85,15 @@ TmuxTreeSwitcher::TmuxTreeSwitcher(ViewManager *viewManager, TmuxController *con
     // window; other kmux windows and applications are unaffected.
     qApp->installEventFilter(this);
 
+    if (_controller) {
+        connect(_controller, &QObject::destroyed, this, [this]() {
+            closeSwitcher(false);
+        });
+        connect(_controller, &TmuxController::detached, this, [this]() {
+            closeSwitcher(false);
+        });
+    }
+
     auto *layout = new QVBoxLayout();
     layout->setSpacing(0);
     layout->setContentsMargins(QMargins());
@@ -136,6 +147,10 @@ TmuxTreeSwitcher::TmuxTreeSwitcher(ViewManager *viewManager, TmuxController *con
 
 void TmuxTreeSwitcher::updateState()
 {
+    if (!_controller) {
+        closeSwitcher(false);
+        return;
+    }
     // Query tmux for all sessions/windows/panes across the whole server.
     QPointer<TmuxTreeSwitcher> self(this);
     _controller->queryTree([self](QList<TmuxController::SessionDescriptor> sessions, QString hostShort) {
@@ -143,7 +158,11 @@ void TmuxTreeSwitcher::updateState()
             return;
         }
         self->_model->setData(sessions, hostShort);
-        self->applyInitialExpansion();
+        if (self->_inputLine->text().isEmpty()) {
+            self->applyInitialExpansion();
+        } else {
+            self->_treeView->expandAll();
+        }
         self->reselectFirst();
     });
 
@@ -151,6 +170,22 @@ void TmuxTreeSwitcher::updateState()
     show();
     raise();
     setFocus();
+}
+
+void TmuxTreeSwitcher::closeSwitcher(bool restoreTerminalFocus)
+{
+    qApp->removeEventFilter(this);
+    hide();
+    if (restoreTerminalFocus && _viewManager) {
+        if (auto *container = _viewManager->activeContainer()) {
+            if (auto *splitter = container->activeViewSplitter()) {
+                if (auto *display = splitter->activeTerminalDisplay()) {
+                    display->setFocus(Qt::OtherFocusReason);
+                }
+            }
+        }
+    }
+    deleteLater();
 }
 
 void TmuxTreeSwitcher::applyInitialExpansion()
@@ -229,19 +264,20 @@ void TmuxTreeSwitcher::reselectFirst()
 void TmuxTreeSwitcher::activateCurrent()
 {
     QModelIndex idx = _treeView->currentIndex();
-    if (!idx.isValid()) {
-        hide();
-        deleteLater();
+    if (!idx.isValid() || !_controller) {
+        closeSwitcher(true);
         return;
     }
     int type = idx.data(TmuxTreeModel::NodeTypeRole).toInt();
     int id = idx.data(TmuxTreeModel::IdRole).toInt();
 
+    bool willSwitch = false;
     // For a pane/window/session in a different session than the current one,
     // we need switch-client first; tmux will re-initialize the controller.
     if (type == TmuxTreeModel::SessionNode) {
         if (id != _controller->sessionId()) {
             _controller->requestSwitchSession(id);
+            willSwitch = true;
         }
     } else {
         // Find which session this item belongs to
@@ -254,9 +290,11 @@ void TmuxTreeSwitcher::activateCurrent()
         if (targetSessionId != _controller->sessionId()) {
             // Switch session first, then select the target
             _controller->requestSwitchSession(targetSessionId);
+            willSwitch = true;
         }
         if (type == TmuxTreeModel::WindowNode) {
             _controller->requestSelectWindow(id);
+            willSwitch = true;
         } else if (type == TmuxTreeModel::PaneNode) {
             // Walk up to find the parent window and select it first —
             // select-pane only works within the active window.
@@ -266,16 +304,14 @@ void TmuxTreeSwitcher::activateCurrent()
                 _controller->requestSelectWindow(windowId);
             }
             _controller->requestSelectPane(id);
+            willSwitch = true;
         }
     }
 
-    hide();
-    deleteLater();
-    // Don't call window()->setFocus() — tmux's %window-pane-changed
-    // response triggers TmuxController::focusPane(), which focuses the
-    // target TerminalDisplay. Calling setFocus() on the window here
-    // would race with that and leave focus on the top-level widget
-    // instead of the terminal.
+    // Restore focus if the user re-selected the already-active session (no
+    // tmux notification will arrive to refocus the pane). When switching, skip
+    // refocusing the old pane so tmux's focus notification wins cleanly.
+    closeSwitcher(!willSwitch);
 }
 
 bool TmuxTreeSwitcher::eventFilter(QObject *obj, QEvent *event)
@@ -292,8 +328,7 @@ bool TmuxTreeSwitcher::eventFilter(QObject *obj, QEvent *event)
         if (keyEvent->key() == Qt::Key_Escape && eventWidget != nullptr && eventWidget->window() == window()) {
             event->accept();
             if (type == QEvent::KeyPress) {
-                hide();
-                deleteLater();
+                closeSwitcher(true);
             }
             return true;
         }

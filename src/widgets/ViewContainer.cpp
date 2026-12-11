@@ -256,12 +256,32 @@ int TabbedViewContainer::currentTabViewCount()
 
 void TabbedViewContainer::moveTabToWindow(int index, QWidget *window)
 {
-    auto splitter = viewSplitterAt(index);
-    auto manager = window->findChild<ViewManager *>();
+    auto *splitter = viewSplitterAt(index);
+    auto *manager = window ? window->findChild<ViewManager *>() : nullptr;
+    if (!splitter || !manager) {
+        return;
+    }
 
-    QHash<TerminalDisplay *, Session *> sessionsMap = _connectedViewManager->forgetAll(splitter);
-
+    // Never locally reparent tmux-managed widgets into another window's
+    // ViewManager — doing so leaves dangling widgets/empty TabPageWidgets and
+    // corrupts both controllers.
     const QList<TerminalDisplay *> displays = splitter->findChildren<TerminalDisplay *>();
+    for (TerminalDisplay *terminal : displays) {
+        if (terminal->sessionController() && terminal->sessionController()->session()
+            && terminal->sessionController()->session()->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
+            return;
+        }
+    }
+
+    auto *oldPage = tabPageAt(index);
+    QHash<TerminalDisplay *, Session *> sessionsMap = _connectedViewManager->forgetAll(splitter);
+    splitter->setParent(nullptr);
+    if (oldPage) {
+        removeTab(index);
+        oldPage->disconnect();
+        delete oldPage;
+    }
+
     for (TerminalDisplay *terminal : displays) {
         manager->attachView(terminal, sessionsMap[terminal]);
     }
@@ -537,8 +557,11 @@ void TabbedViewContainer::viewDestroyed(QObject *view)
     Q_ASSERT(w);
     const int idx = indexOf(w);
 
-    // Remove icon state keyed by this widget (cleanup any matching entry)
+    // Remove icon state keyed by this widget or its wrapped ViewSplitter
     _tabIconState.remove(w);
+    if (auto *page = qobject_cast<TabPageWidget *>(w); page && page->splitter()) {
+        _tabIconState.remove(page->splitter());
+    }
 
     removeTab(idx);
     forgetView();
@@ -1126,10 +1149,12 @@ void TabbedViewContainer::updateContainerBadgeForDisplay(TerminalDisplay *displa
 
 void TabbedViewContainer::closeTerminalTab(int idx)
 {
-    Q_EMIT removeColor(idx);
-
     // Check if this is a tmux tab by looking at the first terminal's session
-    const auto terminals = viewSplitterAt(idx)->findChildren<TerminalDisplay *>();
+    auto *splitter = viewSplitterAt(idx);
+    if (!splitter) {
+        return;
+    }
+    const auto terminals = splitter->findChildren<TerminalDisplay *>();
     if (!terminals.isEmpty()) {
         auto firstSession = terminals.first()->sessionController()->session();
         if (firstSession && firstSession->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
@@ -1137,6 +1162,8 @@ void TabbedViewContainer::closeTerminalTab(int idx)
             return;
         }
     }
+
+    Q_EMIT removeColor(idx);
 
     // Normal (non-tmux) close: close each session individually
     for (auto terminal : terminals) {
@@ -1148,7 +1175,7 @@ void TabbedViewContainer::closeTmuxTab(const QList<TerminalDisplay *> &terminals
 {
     // Find the tmux controller and window ID from the first pane
     auto firstSession = terminals.first()->sessionController()->session();
-    TmuxController *controller = nullptr;
+    QPointer<TmuxController> controller;
     int paneId = -1;
     int windowId = -1;
 
@@ -1169,7 +1196,7 @@ void TabbedViewContainer::closeTmuxTab(const QList<TerminalDisplay *> &terminals
                                                 KStandardGuiItem::cancel(),
                                                 QStringLiteral("ConfirmCloseTmuxWindow"));
 
-    if (result == KMessageBox::PrimaryAction) {
+    if (result == KMessageBox::PrimaryAction && controller) {
         controller->requestCloseWindow(windowId);
     }
 }

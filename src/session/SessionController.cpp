@@ -1222,7 +1222,7 @@ void SessionController::closeSession()
     // For tmux panes, confirm and send kill-pane to tmux.
     // Tmux will notify us via %layout-change / %window-close to trigger cleanup.
     if (session()->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
-        auto *controller = TmuxControllerRegistry::instance()->controllerForSession(session());
+        QPointer<TmuxController> controller = TmuxControllerRegistry::instance()->controllerForSession(session());
         if (controller) {
             int paneId = controller->paneIdForSession(session());
             int windowId = controller->windowIdForPane(paneId);
@@ -1234,7 +1234,7 @@ void SessionController::closeSession()
                                                             KGuiItem(i18nc("@action:button", "Close Tab"), QStringLiteral("application-exit")),
                                                             KStandardGuiItem::cancel(),
                                                             QStringLiteral("ConfirmCloseTmuxWindow"));
-                if (result == KMessageBox::PrimaryAction) {
+                if (result == KMessageBox::PrimaryAction && controller) {
                     controller->requestCloseWindow(windowId);
                 }
             } else {
@@ -1244,7 +1244,7 @@ void SessionController::closeSession()
                                                             KGuiItem(i18nc("@action:button", "Close Pane"), QStringLiteral("application-exit")),
                                                             KStandardGuiItem::cancel(),
                                                             QStringLiteral("ConfirmCloseTmuxPane"));
-                if (result == KMessageBox::PrimaryAction) {
+                if (result == KMessageBox::PrimaryAction && controller) {
                     controller->requestClosePane(paneId);
                 }
             }
@@ -1964,7 +1964,7 @@ static QList<TerminalDisplay *> siblingDisplaysForSync(TerminalDisplay *display)
         || display->sessionController()->session()->paneSyncPolicy() != Session::PaneSyncPolicy::SyncWithSiblings) {
         return {};
     }
-    auto *splitter = qobject_cast<ViewSplitter *>(display->parentWidget());
+    auto *splitter = ViewSplitter::parentSplitterForDisplay(display);
     if (!splitter) {
         return {};
     }

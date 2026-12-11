@@ -18,6 +18,8 @@
 #include <QListView>
 #include <QMainWindow>
 #include <QMenuBar>
+#include <QPersistentModelIndex>
+#include <QPointer>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QTimer>
@@ -42,15 +44,13 @@ struct SSHManagerPluginPrivate {
 
     QMap<Konsole::MainWindow *, SSHManagerTreeWidget *> widgetForWindow;
     QMap<Konsole::MainWindow *, QDockWidget *> dockForWindow;
-    std::unique_ptr<QAction> showQuickAccess = nullptr;
+    QMap<Konsole::MainWindow *, QPointer<QAction>> quickAccessForWindow;
 };
 
 SSHManagerPlugin::SSHManagerPlugin(QObject *object, const QVariantList &args)
     : Konsole::IKonsolePlugin(object, args)
     , d(std::make_unique<SSHManagerPluginPrivate>())
 {
-    d->showQuickAccess = std::make_unique<QAction>();
-
     setName(QStringLiteral("SshManager"));
     KCrash::initialize();
 }
@@ -83,8 +83,12 @@ void SSHManagerPlugin::createWidgetsForMainWindow(Konsole::MainWindow *mainWindo
         Q_EMIT mainWindow->remoteTmuxConnectionRequested(SSHConnectionBuilder::tmuxOptions(data));
     });
 
-    connect(managerWidget, &SSHManagerTreeWidget::quickAccessShortcutChanged, this, [this, mainWindow](QKeySequence s) {
-        mainWindow->actionCollection()->setDefaultShortcut(d->showQuickAccess.get(), s);
+    connect(managerWidget, &SSHManagerTreeWidget::quickAccessShortcutChanged, this, [this](QKeySequence s) {
+        for (auto it = d->quickAccessForWindow.cbegin(); it != d->quickAccessForWindow.cend(); ++it) {
+            if (it.key() && it.value()) {
+                it.key()->actionCollection()->setDefaultShortcut(it.value(), s);
+            }
+        }
 
         QString sequenceText = s.toString();
         QSettings settings;
@@ -117,52 +121,75 @@ void SSHManagerPlugin::activeViewChanged(Konsole::SessionController *controller,
 
     auto terminalDisplay = controller->view();
 
-    d->showQuickAccess = std::make_unique<QAction>(i18n("Open a Remote kmux Connection"));
+    QAction *quickAccess = d->quickAccessForWindow.value(mainWindow);
+    if (!quickAccess) {
+        quickAccess = new QAction(i18n("Open a Remote kmux Connection"), mainWindow);
+        d->quickAccessForWindow.insert(mainWindow, quickAccess);
+        connect(mainWindow, &QObject::destroyed, this, [this, mainWindow]() {
+            d->quickAccessForWindow.remove(mainWindow);
+            d->widgetForWindow.remove(mainWindow);
+            d->dockForWindow.remove(mainWindow);
+        });
 
-    QSettings settings;
-    settings.beginGroup(QStringLiteral("plugins"));
-    settings.beginGroup(QStringLiteral("sshplugin"));
+        QSettings settings;
+        settings.beginGroup(QStringLiteral("plugins"));
+        settings.beginGroup(QStringLiteral("sshplugin"));
 
-    const QKeySequence def(Qt::CTRL | Qt::ALT | Qt::Key_H);
-    const QString defText = def.toString();
-    const QString entry = settings.value(QStringLiteral("ssh_shortcut"), defText).toString();
-    const QKeySequence shortcutEntry(entry);
+        const QKeySequence def(Qt::CTRL | Qt::ALT | Qt::Key_H);
+        const QString defText = def.toString();
+        const QString entry = settings.value(QStringLiteral("ssh_shortcut"), defText).toString();
+        const QKeySequence shortcutEntry(entry);
 
-    mainWindow->actionCollection()->setDefaultShortcut(d->showQuickAccess.get(), shortcutEntry);
-    terminalDisplay->addAction(d->showQuickAccess.get());
+        mainWindow->actionCollection()->setDefaultShortcut(quickAccess, shortcutEntry);
 
-    connect(d->showQuickAccess.get(), &QAction::triggered, this, [this, terminalDisplay, mainWindow] {
-        auto bar = new KCommandBar(terminalDisplay->topLevelWidget());
-        QList<QAction *> actions;
-        for (int i = 0; i < d->model.rowCount(); i++) {
-            QModelIndex folder = d->model.index(i, 0);
-            for (int e = 0; e < d->model.rowCount(folder); e++) {
-                QModelIndex idx = d->model.index(e, 0, folder);
-                QAction *act = new QAction(idx.data().toString());
-                connect(act, &QAction::triggered, this, [this, idx, mainWindow] {
-                    const auto *item = d->model.itemFromIndex(idx);
-                    const auto data = item->data(SSHManagerModel::SSHRole).value<SSHConfigurationData>();
-                    Q_EMIT mainWindow->remoteTmuxConnectionRequested(SSHConnectionBuilder::tmuxOptions(data));
-                });
-                actions.append(act);
+        QPointer<Konsole::MainWindow> windowGuard(mainWindow);
+        connect(quickAccess, &QAction::triggered, this, [this, windowGuard] {
+            if (!windowGuard) {
+                return;
             }
-        }
+            auto bar = new KCommandBar(windowGuard);
+            QList<QAction *> actions;
+            for (int i = 0; i < d->model.rowCount(); i++) {
+                QModelIndex folder = d->model.index(i, 0);
+                for (int e = 0; e < d->model.rowCount(folder); e++) {
+                    QPersistentModelIndex idx(d->model.index(e, 0, folder));
+                    QAction *act = new QAction(idx.data().toString(), bar);
+                    connect(act, &QAction::triggered, this, [this, idx, windowGuard] {
+                        if (!idx.isValid() || !windowGuard) {
+                            return;
+                        }
+                        const auto *item = d->model.itemFromIndex(idx);
+                        if (!item) {
+                            return;
+                        }
+                        const auto data = item->data(SSHManagerModel::SSHRole).value<SSHConfigurationData>();
+                        Q_EMIT windowGuard->remoteTmuxConnectionRequested(SSHConnectionBuilder::tmuxOptions(data));
+                    });
+                    actions.append(act);
+                }
+            }
 
-        if (actions.isEmpty()) // no ssh config found, must give feedback to the user about that
-        {
-            const QString feedbackMessage = i18n("No saved SSH config found. You can add one on Plugins -> SSH Manager");
-            const QString feedbackTitle = i18n("Plugins - SSH Manager");
-            KMessageBox::error(terminalDisplay->topLevelWidget(), feedbackMessage, feedbackTitle);
-            return;
-        }
+            if (actions.isEmpty()) // no ssh config found, must give feedback to the user about that
+            {
+                const QString feedbackMessage = i18n("No saved SSH config found. You can add one on Plugins -> SSH Manager");
+                const QString feedbackTitle = i18n("Plugins - SSH Manager");
+                KMessageBox::error(windowGuard, feedbackMessage, feedbackTitle);
+                bar->deleteLater();
+                return;
+            }
 
-        QVector<KCommandBar::ActionGroup> groups;
-        groups.push_back(KCommandBar::ActionGroup{i18n("Remote Hosts"), actions});
-        bar->setActions(groups);
-        bar->show();
-    });
+            QVector<KCommandBar::ActionGroup> groups;
+            groups.push_back(KCommandBar::ActionGroup{i18n("Remote Hosts"), actions});
+            bar->setActions(groups);
+            bar->show();
+        });
+    }
 
-    if (mainWindow) {
+    if (!terminalDisplay->actions().contains(quickAccess)) {
+        terminalDisplay->addAction(quickAccess);
+    }
+
+    if (mainWindow && d->widgetForWindow.contains(mainWindow)) {
         d->widgetForWindow[mainWindow]->setCurrentController(controller);
     }
 }

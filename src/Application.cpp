@@ -242,36 +242,39 @@ bool Application::restoreTmuxWindow(MainWindow *window)
     }
 
     TmuxController *controller = bridge->controller();
+    QPointer<TmuxController> controllerGuard(controller);
     auto restoreStarted = std::make_shared<bool>(false);
-    connect(controller, &TmuxController::initialWindowsOpened, window, [controller, windowGuard, state, launchToken, restoreStarted]() {
-        if (*restoreStarted || !windowGuard) {
+    connect(controller, &TmuxController::initialWindowsOpened, window, [controllerGuard, windowGuard, state, launchToken, restoreStarted]() {
+        if (*restoreStarted || !windowGuard || !controllerGuard) {
             return;
         }
         *restoreStarted = true;
-        controller->restoreWorkspace(state.workspace,
-                                     launchToken,
-                                     [controller, windowGuard, state](TmuxController::WorkspaceRestoreResult result, const QString &error) {
-                                         if (!windowGuard) {
-                                             return;
-                                         }
-                                         controller->restrictToWindowIndexes(state.visibleWindowIndexes);
-                                         controller->restoreActiveWindowIndex(state.activeWindowIndex);
-                                         windowGuard->viewManager()->toggleActionsBasedOnState();
-                                         windowGuard->show();
+        controllerGuard->restoreWorkspace(state.workspace,
+                                          launchToken,
+                                          [controllerGuard, windowGuard, state](TmuxController::WorkspaceRestoreResult result, const QString &error) {
+                                              if (!windowGuard || !controllerGuard) {
+                                                  return;
+                                              }
+                                              if (result != TmuxController::WorkspaceRestoreResult::Failed) {
+                                                  controllerGuard->restrictToWindowIndexes(state.visibleWindowIndexes);
+                                                  controllerGuard->restoreActiveWindowIndex(state.activeWindowIndex);
+                                              }
+                                              windowGuard->viewManager()->toggleActionsBasedOnState();
+                                              windowGuard->show();
 
-                                         if (result == TmuxController::WorkspaceRestoreResult::ColdRestore) {
-                                             for (Session *session : windowGuard->viewManager()->sessions()) {
-                                                 for (TerminalDisplay *view : session->views()) {
-                                                     view->setTmuxConnectionBanner(TmuxConnectionBanner::RestoredAfterReboot);
-                                                 }
-                                             }
-                                         } else if (result == TmuxController::WorkspaceRestoreResult::Failed) {
-                                             KMessageBox::error(
-                                                 windowGuard,
-                                                 i18n("kmux opened the tmux session but could not safely restore the saved workspace.\n\n%1", error),
-                                                 i18nc("@title:window", "Workspace Restore Incomplete"));
-                                         }
-                                     });
+                                              if (result == TmuxController::WorkspaceRestoreResult::ColdRestore) {
+                                                  for (Session *session : windowGuard->viewManager()->sessions()) {
+                                                      for (TerminalDisplay *view : session->views()) {
+                                                          view->setTmuxConnectionBanner(TmuxConnectionBanner::RestoredAfterReboot);
+                                                      }
+                                                  }
+                                              } else if (result == TmuxController::WorkspaceRestoreResult::Failed) {
+                                                  KMessageBox::error(
+                                                      windowGuard,
+                                                      i18n("kmux opened the tmux session but could not safely restore the saved workspace.\n\n%1", error),
+                                                      i18nc("@title:window", "Workspace Restore Incomplete"));
+                                              }
+                                          });
     });
     return true;
 }
@@ -406,7 +409,9 @@ void Application::createTmuxWindow(MainWindow *source, const QString &directory)
     QPointer<MainWindow> sourceGuard(source);
     const QString tmuxPath = bridge->tmuxPath();
     const QStringList tmuxArgs = bridge->tmuxArgs();
-    const QStringList command = bridge->command();
+    const QString currentSession = bridge->controller()->sessionName();
+    const QStringList command =
+        !currentSession.isEmpty() ? QStringList{QStringLiteral("attach-session"), QStringLiteral("-t"), QLatin1Char('=') + currentSession} : bridge->command();
     const QStringList rshCommand = bridge->rshCommand();
     const QProcessEnvironment processEnvironment = bridge->processEnvironment();
 
@@ -452,11 +457,15 @@ void Application::detachTmuxWindow(MainWindow *source, int windowId)
     bridge->controller()->hideWindow(windowId);
 
     // Spawn a new MainWindow via newMainWindow() so it gets plugins and
-    // signal wiring. Attach its own bridge to the same tmux session, but
-    // restricted to the detached window so it shows only that one tab.
+    // signal wiring. Attach its own bridge to the controller's current tmux
+    // session (even if the user switched sessions since launch), restricted to
+    // the detached window so it shows only that one tab.
+    const QString currentSession = bridge->controller()->sessionName();
+    const QStringList attachCommand =
+        !currentSession.isEmpty() ? QStringList{QStringLiteral("attach-session"), QStringLiteral("-t"), QLatin1Char('=') + currentSession} : bridge->command();
     MainWindow *window = newMainWindow();
     auto *newBridge = new TmuxProcessBridge(window->viewManager(), window);
-    if (!newBridge->start(bridge->tmuxPath(), bridge->tmuxArgs(), bridge->command(), bridge->rshCommand(), bridge->processEnvironment())) {
+    if (!newBridge->start(bridge->tmuxPath(), bridge->tmuxArgs(), attachCommand, bridge->rshCommand(), bridge->processEnvironment())) {
         delete window;
         return;
     }
@@ -474,9 +483,8 @@ void Application::mergeTmuxWindow(MainWindow *source, int windowId)
     }
     auto *sourceCtrl = sourceBridge->controller();
 
-    // Pick the target MainWindow: among same-session controllers excluding
-    // ourselves, the one with the most visible tabs wins; ties go to the
-    // first-registered (QList::append order).
+    // Pick the target MainWindow on the SAME tmux server and session, skipping
+    // restricted single-window targets whose unhideWindow() would no-op.
     TmuxController *target = nullptr;
     int bestTabs = -1;
     const auto controllers = TmuxControllerRegistry::instance()->controllers();
@@ -484,7 +492,12 @@ void Application::mergeTmuxWindow(MainWindow *source, int windowId)
         if (c == sourceCtrl) {
             continue;
         }
-        if (c->sessionId() != sourceCtrl->sessionId()) {
+        if (c->sessionId() != sourceCtrl->sessionId() || c->restrictedWindowId() >= 0) {
+            continue;
+        }
+        auto *candidateBridge = qobject_cast<TmuxProcessBridge *>(c->parent());
+        if (!candidateBridge || candidateBridge->tmuxPath() != sourceBridge->tmuxPath() || candidateBridge->tmuxArgs() != sourceBridge->tmuxArgs()
+            || candidateBridge->rshCommand() != sourceBridge->rshCommand()) {
             continue;
         }
         const int tabs = c->windowToTabIndex().size();
@@ -499,7 +512,11 @@ void Application::mergeTmuxWindow(MainWindow *source, int windowId)
     }
 
     target->unhideWindow(windowId);
-    source->deleteLater();
+    if (sourceCtrl->windowToTabIndex().size() <= 1) {
+        source->deleteLater();
+    } else {
+        sourceCtrl->hideWindow(windowId);
+    }
 }
 
 void Application::detachTerminals(MainWindow *currentWindow, ViewSplitter *splitter, const QHash<TerminalDisplay *, Session *> &sessionsMap)
@@ -535,6 +552,32 @@ int Application::newInstance()
     // create a new window or use an existing one
     MainWindow *window = processWindowArgs(createdNewMainWindow);
 
+    // Optional remote-shell wrapper (rsync-style): --rsh overrides
+    // KMUX_RSH. Split with shell-like quoting so "ssh -p 2222 host" works.
+    QString rshString;
+    if (m_parser->isSet(QStringLiteral("rsh"))) {
+        rshString = m_parser->value(QStringLiteral("rsh"));
+    } else {
+        rshString = qEnvironmentVariable("KMUX_RSH");
+    }
+    const QStringList rshCommand = rshString.isEmpty() ? QStringList() : QProcess::splitCommand(rshString);
+
+    const QString requestedWorkdir = m_parser->isSet(QStringLiteral("workdir")) ? m_parser->value(QStringLiteral("workdir")) : QString();
+
+    // When reusing an existing MainWindow (e.g., `kmux --new-tab`), open a new
+    // tmux window in its existing bridge rather than attaching a second bridge
+    // to the same ViewManager.
+    if (!createdNewMainWindow) {
+        if (auto *existingBridge = window->findChild<TmuxProcessBridge *>(); existingBridge && existingBridge->controller()) {
+            const QString dir = !requestedWorkdir.isEmpty() ? requestedWorkdir : (existingBridge->rshCommand().isEmpty() ? QDir::currentPath() : QString());
+            existingBridge->controller()->requestNewWindow(dir);
+            window->show();
+            window->raise();
+            window->activateWindow();
+            return 0;
+        }
+    }
+
     // Spawn tmux in plain control mode (-C) as a hidden subprocess.
     // No PTY, no Session, no terminal emulation — TmuxProcessBridge
     // pipes stdout lines to TmuxGateway and stdin commands back.
@@ -549,26 +592,19 @@ int Application::newInstance()
         tmuxArgs << QStringLiteral("-S") << m_parser->value(QStringLiteral("socket"));
     }
 
-    // Build tmux command: "new-session -A -c <CWD> [-s <session>]"
-    // -c pins the first pane to the directory we were launched from,
-    // independent of where tmux's process CWD ends up. That matters
-    // because TmuxProcessBridge moves tmux's CWD into the XDG state
-    // log dir when -vvvv is on, and without an explicit -c the first
-    // pane would inherit that log dir as its working directory.
-    QStringList tmuxCommand = {QStringLiteral("new-session"), QStringLiteral("-A"), QStringLiteral("-c"), QDir::currentPath()};
+    // Build tmux command: "new-session -A [-c <dir>] [-s <session>]"
+    // For local sessions, -c pins the first pane to --workdir or our launch CWD
+    // so -vvvv log-dir changes cannot hijack the pane's working directory. For
+    // --rsh sessions, only pass -c when --workdir was explicitly requested
+    // (a local path does not generally exist on the remote host).
+    QStringList tmuxCommand = {QStringLiteral("new-session"), QStringLiteral("-A")};
+    const QString initialDir = !requestedWorkdir.isEmpty() ? requestedWorkdir : (rshCommand.isEmpty() ? QDir::currentPath() : QString());
+    if (!initialDir.isEmpty()) {
+        tmuxCommand << QStringLiteral("-c") << initialDir;
+    }
     if (m_parser->isSet(QStringLiteral("tmux-session"))) {
         tmuxCommand << QStringLiteral("-s") << m_parser->value(QStringLiteral("tmux-session"));
     }
-
-    // Optional remote-shell wrapper (rsync-style): --rsh overrides
-    // KMUX_RSH. Split with shell-like quoting so "ssh -p 2222 host" works.
-    QString rshString;
-    if (m_parser->isSet(QStringLiteral("rsh"))) {
-        rshString = m_parser->value(QStringLiteral("rsh"));
-    } else {
-        rshString = qEnvironmentVariable("KMUX_RSH");
-    }
-    const QStringList rshCommand = rshString.isEmpty() ? QStringList() : QProcess::splitCommand(rshString);
 
     const QString tmuxPath = m_parser->isSet(QStringLiteral("tmux-path")) ? m_parser->value(QStringLiteral("tmux-path")) : QString();
 

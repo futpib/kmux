@@ -18,6 +18,7 @@ private Q_SLOTS:
     void manualConfigKeepsArgumentsSeparate();
     void advancedTmuxOptionsArePreserved();
     void usesOnlyKmuxConfigNamespace();
+    void dashPrefixedHostUsesOptionTerminator();
 };
 
 void SSHConnectionBuilderTest::importedConfigUsesAlias()
@@ -72,6 +73,18 @@ void SSHConnectionBuilderTest::usesOnlyKmuxConfigNamespace()
 {
     QCOMPARE(SSHManagerConfig::fileName(), QStringLiteral("kmuxsshconfig"));
     QVERIFY(!SSHManagerConfig::fileName().contains(QLatin1String("konsole"), Qt::CaseInsensitive));
+}
+
+void SSHConnectionBuilderTest::dashPrefixedHostUsesOptionTerminator()
+{
+    SSHConfigurationData manual;
+    manual.host = QStringLiteral("-oProxyCommand=id");
+    QCOMPARE(SSHConnectionBuilder::sshCommand(manual), QStringList({QStringLiteral("ssh"), QStringLiteral("--"), QStringLiteral("-oProxyCommand=id")}));
+
+    SSHConfigurationData alias;
+    alias.name = QStringLiteral("-evil-alias");
+    alias.useSshConfig = true;
+    QCOMPARE(SSHConnectionBuilder::sshCommand(alias), QStringList({QStringLiteral("ssh"), QStringLiteral("--"), QStringLiteral("-evil-alias")}));
 }
 
 QTEST_APPLESS_MAIN(SSHConnectionBuilderTest)

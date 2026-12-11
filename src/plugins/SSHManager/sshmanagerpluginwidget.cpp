@@ -560,8 +560,14 @@ void SSHManagerTreeWidget::handleTreeClick(Qt::MouseButton btn, const QModelInde
             return;
         }
 
-        Q_EMIT requestNewTab();
-        SSHManagerPlugin::requestConnection(d->filterModel, d->model, d->controller, sourceIdx);
+        // Open the host as a remote kmux tmux connection when possible;
+        // pass the proxy index (or nullptr filterModel for sourceIdx) so
+        // mapToSource is never applied twice.
+        if (const auto *item = d->model->itemFromIndex(sourceIdx)) {
+            const auto data = item->data(SSHManagerModel::SSHRole).value<SSHConfigurationData>();
+            Q_EMIT requestRemoteConnection(data);
+            return;
+        }
     }
 }
 

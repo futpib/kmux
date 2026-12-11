@@ -285,9 +285,13 @@ void ViewManager::setupActions()
     _tmuxPrefixAction->setText(i18nc("@action:inmenu", "Show tmux Prefix Palette"));
     _tmuxPrefixAction->setIcon(QIcon::fromTheme(QStringLiteral("input-keyboard")));
     connect(_tmuxPrefixAction, &QAction::triggered, this, &ViewManager::showTmuxPrefixPalette);
-    // Rebind this action's shortcut to whatever tmux reports as its prefix
-    // whenever a controller attaches or reports new bindings.
+    // Rebind this action's shortcut to whatever THIS ViewManager's tmux
+    // controller reports as its prefix (never let a different window/server
+    // overwrite our prefix shortcut).
     connect(TmuxControllerRegistry::instance(), &TmuxControllerRegistry::controllerAdded, this, [this](TmuxController *ctrl) {
+        if (ctrl->viewManager() != this) {
+            return;
+        }
         connect(ctrl, &TmuxController::prefixBindingsChanged, this, [this, ctrl]() {
             if (!_tmuxPrefixAction) {
                 return;
@@ -1078,27 +1082,32 @@ void ViewManager::splitAutoNextTab()
 
 void ViewManager::splitView(Qt::Orientation orientation, bool fromNextTab)
 {
-    // For tmux panes, delegate the split to tmux instead of creating a local session.
-    // Tmux will send %layout-change which triggers applyLayout to rebuild the splitter.
-    if (!fromNextTab) {
-        int currentSessionId = currentSession();
-        if (currentSessionId >= 0) {
-            Session *activeSession = SessionManager::instance()->idToSession(currentSessionId);
-            if (activeSession && activeSession->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
-                auto *ctrl = TmuxControllerRegistry::instance()->controllerForSession(activeSession);
-                if (ctrl) {
-                    // Use the controller's activePaneId rather than looking up
-                    // from currentSession(). After a layout rebuild, focus
-                    // propagation to currentSession() is asynchronous, but
-                    // activePaneId is updated synchronously from tmux
-                    // notifications and is always authoritative.
-                    int paneId = ctrl->activePaneId();
-                    if (paneId < 0) {
-                        paneId = ctrl->paneIdForSession(activeSession);
-                    }
-                    ctrl->requestSplitPane(paneId, orientation, activeSession->currentWorkingDirectory());
-                    return;
+    // For tmux panes, delegate splits to tmux instead of locally reparenting
+    // widgets (which would desync tmux's window/pane ownership).
+    int currentSessionId = currentSession();
+    if (currentSessionId >= 0) {
+        Session *activeSession = SessionManager::instance()->idToSession(currentSessionId);
+        if (activeSession && activeSession->paneSyncPolicy() == Session::PaneSyncPolicy::SyncWithSiblings) {
+            auto *ctrl = TmuxControllerRegistry::instance()->controllerForSession(activeSession);
+            if (ctrl) {
+                int dstPaneId = ctrl->activePaneId();
+                if (dstPaneId < 0) {
+                    dstPaneId = ctrl->paneIdForSession(activeSession);
                 }
+                if (!fromNextTab) {
+                    ctrl->requestSplitPane(dstPaneId, orientation, activeSession->currentWorkingDirectory());
+                } else {
+                    const int tabId = _viewContainer->indexOfSplitter(_viewContainer->activeViewSplitter());
+                    auto *nextTab = _viewContainer->viewSplitterAt(tabId + 1);
+                    if (nextTab && nextTab->activeTerminalDisplay() && nextTab->activeTerminalDisplay()->sessionController()) {
+                        Session *nextSession = nextTab->activeTerminalDisplay()->sessionController()->session();
+                        const int srcPaneId = nextSession ? ctrl->paneIdForSession(nextSession) : -1;
+                        if (srcPaneId >= 0 && dstPaneId >= 0 && srcPaneId != dstPaneId) {
+                            ctrl->requestMovePane(srcPaneId, dstPaneId, orientation, false);
+                        }
+                    }
+                }
+                return;
             }
         }
     }
@@ -1351,7 +1360,12 @@ TerminalDisplay *ViewManager::findTerminalDisplay(int viewId)
 void ViewManager::setCurrentView(TerminalDisplay *view)
 {
     auto parentSplitter = ViewSplitter::parentSplitterForDisplay(view);
-    _viewContainer->setCurrentWidget(parentSplitter->getToplevelSplitter());
+    if (parentSplitter) {
+        const int tabIdx = _viewContainer->indexOfSplitter(parentSplitter->getToplevelSplitter());
+        if (tabIdx >= 0) {
+            _viewContainer->setCurrentIndex(tabIdx, Qt::ShortcutFocusReason);
+        }
+    }
     // Scriptable/DBus API: treat as shortcut-equivalent user intent so tmux's
     // active pane tracks external clients calling setCurrentView().
     view->setFocus(Qt::ShortcutFocusReason);
@@ -1781,7 +1795,10 @@ void ViewManager::restoreSessions(const KConfigGroup &group)
 
     if (display != nullptr) {
         if (auto *splitter = ViewSplitter::parentSplitterForDisplay(display); splitter != nullptr) {
-            activeContainer()->setCurrentWidget(splitter->getToplevelSplitter());
+            const int tabIdx = activeContainer()->indexOfSplitter(splitter->getToplevelSplitter());
+            if (tabIdx >= 0) {
+                activeContainer()->setCurrentIndex(tabIdx, Qt::OtherFocusReason);
+            }
         }
         display->setFocus(Qt::OtherFocusReason);
     }
@@ -1844,7 +1861,10 @@ void ViewManager::setCurrentSession(int sessionId)
 
         auto *splitter = ViewSplitter::parentSplitterForDisplay(display);
         if (splitter != nullptr) {
-            _viewContainer->setCurrentWidget(splitter->getToplevelSplitter());
+            const int tabIdx = _viewContainer->indexOfSplitter(splitter->getToplevelSplitter());
+            if (tabIdx >= 0) {
+                _viewContainer->setCurrentIndex(tabIdx, Qt::ShortcutFocusReason);
+            }
         }
     }
 }
