@@ -310,6 +310,7 @@ if(HAIKU)
 endif()
 
 set_target_properties(konsoleprivate PROPERTIES
+    OUTPUT_NAME kmuxprivate
     VERSION ${RELEASE_SERVICE_VERSION}
 )
 
@@ -356,6 +357,7 @@ if(HAVE_DBUS)
 endif()
 
 set_target_properties(konsoleapp PROPERTIES
+    OUTPUT_NAME kmuxapp
     VERSION ${RELEASE_SERVICE_VERSION}
 )
 
@@ -386,18 +388,18 @@ endif()
 
 if(APPLE)
     set_target_properties(kmux PROPERTIES
-        MACOSX_BUNDLE_GUI_IDENTIFIER "org.kde.konsole"
-        MACOSX_BUNDLE_BUNDLE_NAME "Konsole"
-        MACOSX_BUNDLE_DISPLAY_NAME "Konsole"
-        MACOSX_BUNDLE_INFO_STRING "Konsole, the KDE terminal emulator"
-        MACOSX_BUNDLE_LONG_VERSION_STRING "Konsole ${RELEASE_SERVICE_VERSION}"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "org.kde.kmux"
+        MACOSX_BUNDLE_BUNDLE_NAME "kmux"
+        MACOSX_BUNDLE_DISPLAY_NAME "kmux"
+        MACOSX_BUNDLE_INFO_STRING "kmux, Konsole with native tmux integration"
+        MACOSX_BUNDLE_LONG_VERSION_STRING "kmux ${RELEASE_SERVICE_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${RELEASE_SERVICE_VERSION_MAJOR}.${RELEASE_SERVICE_VERSION_MINOR}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${RELEASE_SERVICE_VERSION}"
         MACOSX_BUNDLE_COPYRIGHT "1997-2022 The Konsole Developers")
 endif()
 
 install(TARGETS kmux ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
-install(FILES settings/konsole.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
+install(FILES settings/konsole.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR} RENAME kmux.kcfg)
 
 ### Embedded Konsole KPart
 
