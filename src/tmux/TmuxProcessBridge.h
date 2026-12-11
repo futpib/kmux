@@ -117,6 +117,7 @@ private:
     // a startup-failure diagnostic; this keeps an untouched copy (e.g. the
     // wrapper's error message) to report. Cleared once ready() fires.
     QByteArray _startupOutput;
+    QByteArray _stderrOutput;
     QString _tmuxPath;
     QStringList _tmuxArgs;
     QStringList _command;

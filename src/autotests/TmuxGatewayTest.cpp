@@ -254,6 +254,141 @@ void TmuxGatewayTest::testChangingTimeoutRearmsOutstandingCommand()
     QCOMPARE(spy.count(), 1);
 }
 
+void TmuxGatewayTest::testSendKeysHandlesTruncatedAndInvalidUtf8()
+{
+    QList<QByteArray> sent;
+    TmuxGateway gateway([&](const QByteArray &data) {
+        sent.append(data);
+    });
+
+    // Previously any truncated/invalid UTF-8 lead byte (>= 0xC0) looped forever
+    // sending empty `send-keys -l -t %0 ` commands until OOM.
+    gateway.sendKeys(0, QByteArray("\xC3"));
+    gateway.sendKeys(0, QByteArray("abc\xC3 "));
+    gateway.sendKeys(0, QByteArray("\xC0\xAF\xED\xA0\x80\xF4\x90\x80\x80"));
+    gateway.sendKeys(0, QByteArray("ok\xD0\xBF\xD1\x80\xC3")); // valid Cyrillic + trailing truncated lead byte
+
+    QVERIFY(sent.size() > 0 && sent.size() < 20);
+    for (const QByteArray &line : sent) {
+        QVERIFY2(!line.trimmed().endsWith("-l -t %0"), line.constData());
+    }
+    bool sawRawHexC3 = false;
+    bool sawValidCyrillicLiteral = false;
+    for (const QByteArray &line : sent) {
+        if (line.contains("send-keys -H -t %0 c3")) {
+            sawRawHexC3 = true;
+        }
+        if (line.contains("send-keys -l -t %0 ok\xD0\xBF\xD1\x80")) {
+            sawValidCyrillicLiteral = true;
+        }
+    }
+    QVERIFY(sawRawHexC3);
+    QVERIFY(sawValidCyrillicLiteral);
+}
+
+void TmuxGatewayTest::testSendKeysPreservesCtrlJAndCtrlH()
+{
+    QList<QByteArray> sent;
+    TmuxGateway gateway([&](const QByteArray &data) {
+        sent.append(data);
+    });
+
+    gateway.sendKeys(0, QByteArray("\n")); // Ctrl+J
+    gateway.sendKeys(0, QByteArray("\r")); // Enter
+    gateway.sendKeys(0, QByteArray("\x08")); // Ctrl+H
+    gateway.sendKeys(0, QByteArray("\x7f")); // Backspace
+
+    QCOMPARE(sent.size(), 4);
+    QCOMPARE(sent[0].trimmed(), QByteArray("send-keys -t %0 0xa"));
+    QCOMPARE(sent[1].trimmed(), QByteArray("send-keys -t %0 Enter"));
+    QCOMPARE(sent[2].trimmed(), QByteArray("send-keys -t %0 0x8"));
+    QCOMPARE(sent[3].trimmed(), QByteArray("send-keys -t %0 BSpace"));
+}
+
+void TmuxGatewayTest::testResponsePayloadPreservesMismatchedEndAndErrorLines()
+{
+    TmuxGateway gateway([](const QByteArray &) { });
+
+    bool okResult = false;
+    QString got;
+    bool exitFired = false;
+    connect(&gateway, &TmuxGateway::exitReceived, this, [&](const QString &) {
+        exitFired = true;
+    });
+
+    gateway.sendCommand(TmuxCommand(QStringLiteral("capture-pane")), [&](bool ok, const QString &response) {
+        okResult = ok;
+        got = response;
+    });
+
+    gateway.processLine("%begin 1779000000 5 1");
+    gateway.processLine("%error build failed");
+    gateway.processLine("%end 1779000000 99 1");
+    gateway.processLine("%exit");
+    gateway.processLine("%end 1779000000 5 1");
+
+    QVERIFY(okResult);
+    QVERIFY(!exitFired);
+    QCOMPARE(got, QStringLiteral("%error build failed\n%end 1779000000 99 1\n%exit"));
+}
+
+void TmuxGatewayTest::testFinishCommandIsReentrantSafe()
+{
+    TmuxGateway gateway([](const QByteArray &) { });
+
+    QString firstResp;
+    QString secondResp;
+    gateway.sendCommand(TmuxCommand(QStringLiteral("display-message")), [&](bool ok, const QString &resp) {
+        QVERIFY(ok);
+        firstResp = resp;
+        // Re-enter processLine while inside the first command's callback.
+        gateway.processLine("%begin 1779000001 2 1");
+        gateway.processLine("second-reply");
+        gateway.processLine("%end 1779000001 2 1");
+    });
+    gateway.sendCommand(TmuxCommand(QStringLiteral("display-message")), [&](bool ok, const QString &resp) {
+        QVERIFY(ok);
+        secondResp = resp;
+    });
+
+    gateway.processLine("%begin 1779000000 1 1");
+    gateway.processLine("first-reply");
+    gateway.processLine("%end 1779000000 1 1");
+
+    QCOMPARE(firstResp, QStringLiteral("first-reply"));
+    QCOMPARE(secondResp, QStringLiteral("second-reply"));
+}
+
+void TmuxGatewayTest::testExitFailsPendingCallbacksAndClientSessionSpaces()
+{
+    TmuxGateway gateway([](const QByteArray &) { });
+
+    // %client-session-changed must preserve spaces in the session name.
+    QSignalSpy clientSpy(&gateway, &TmuxGateway::clientSessionChanged);
+    gateway.processLine("%client-session-changed /dev/pts/1 $2 my work session");
+    QCOMPARE(clientSpy.count(), 1);
+    QCOMPARE(clientSpy.first().at(0).toString(), QStringLiteral("/dev/pts/1"));
+    QCOMPARE(clientSpy.first().at(1).toInt(), 2);
+    QCOMPARE(clientSpy.first().at(2).toString(), QStringLiteral("my work session"));
+
+    // %exit-extra must not match %exit.
+    QSignalSpy exitSpy(&gateway, &TmuxGateway::exitReceived);
+    gateway.processLine("%exit-extra foo");
+    QCOMPARE(exitSpy.count(), 0);
+
+    // Real %exit must fail queued callbacks rather than dropping them.
+    bool cbCalled = false;
+    bool cbOk = true;
+    gateway.sendCommand(TmuxCommand(QStringLiteral("list-windows")), [&](bool ok, const QString &) {
+        cbCalled = true;
+        cbOk = ok;
+    });
+    gateway.processLine("%exit server exited");
+    QCOMPARE(exitSpy.count(), 1);
+    QVERIFY(cbCalled);
+    QVERIFY(!cbOk);
+}
+
 QTEST_MAIN(TmuxGatewayTest)
 
 #include "moc_TmuxGatewayTest.cpp"

@@ -87,6 +87,7 @@ private:
     int _handshakeTimeoutMs = 8000;
     QTimer *_handshakeTimer = nullptr;
     QTimer *_ttyHintTimer = nullptr;
+    QTimer *_retryTimer = nullptr;
 };
 
 }

@@ -148,6 +148,22 @@ void TmuxFormatSpecTest::testFieldsWithDuplicateBoundaryNonceAreDistinct()
     QVERIFY(a.tmuxFormatString() != b.tmuxFormatString());
 }
 
+void TmuxFormatSpecTest::testParseRowsPreservesTrailingNewlineEmptySingleFieldAndOutlivesSpec()
+{
+    QList<TmuxFormatSpec::Row> rows;
+    {
+        TmuxFormatSpec spec({QStringLiteral("title")});
+        const QString fmt = spec.tmuxFormatString();
+        const QString rs = fmt.mid(QStringLiteral("#{title}").size());
+        const QString resp = QStringLiteral("line\n") + rs + QLatin1Char('\n') + rs + QLatin1Char('\n');
+        rows = spec.parseRows(resp);
+    }
+    // Spec has been destroyed — Row must still safely resolve field names.
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows[0].value(QStringLiteral("title")), QStringLiteral("line\n"));
+    QCOMPARE(rows[1].value(QStringLiteral("title")), QString());
+}
+
 QTEST_GUILESS_MAIN(Konsole::TmuxFormatSpecTest)
 
 #include "moc_TmuxFormatSpecTest.cpp"

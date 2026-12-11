@@ -104,7 +104,9 @@ private:
         CommandCallback callback;
         QString response;
         int responseLines = 0;
-        int commandId = -1;
+        qint64 commandTimestamp = -1;
+        qint64 commandNumber = -1;
+        int commandFlags = -1;
     };
     QQueue<PendingCommand> _pendingCommands;
     bool _inResponseBlock = false;

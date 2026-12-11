@@ -28,6 +28,11 @@ private Q_SLOTS:
     void testChangingTimeoutRearmsOutstandingCommand();
     void testExtendedOutputParsedAsOutput();
     void testSubscriptionChangedParsed();
+    void testSendKeysHandlesTruncatedAndInvalidUtf8();
+    void testSendKeysPreservesCtrlJAndCtrlH();
+    void testResponsePayloadPreservesMismatchedEndAndErrorLines();
+    void testFinishCommandIsReentrantSafe();
+    void testExitFailsPendingCallbacksAndClientSessionSpaces();
 };
 }
 

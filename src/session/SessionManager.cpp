@@ -104,6 +104,11 @@ Session *SessionManager::createSession(Profile::Ptr profile)
 
     // ask for notification when session dies
     connect(session, &Konsole::Session::finished, this, &SessionManager::sessionTerminated);
+    connect(session, &QObject::destroyed, this, [this, session]() {
+        _sessions.removeAll(session);
+        _sessionProfiles.remove(session);
+        _sessionRuntimeProfiles.remove(session);
+    });
 
     // add session to active list
     _sessions << session;
@@ -122,6 +127,11 @@ VirtualSession *SessionManager::createVirtualSession(Profile::Ptr profile)
     applyProfile(session, profile, false);
 
     connect(session, &Konsole::Session::finished, this, &SessionManager::sessionTerminated);
+    connect(session, &QObject::destroyed, this, [this, session]() {
+        _sessions.removeAll(session);
+        _sessionProfiles.remove(session);
+        _sessionRuntimeProfiles.remove(session);
+    });
 
     _sessions << session;
     _sessionProfiles.insert(session, profile);

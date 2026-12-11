@@ -37,18 +37,30 @@ void TmuxGateway::processLine(const QByteArray &line)
     noteServerActivity();
 
     if (_inResponseBlock) {
-        // Match %end/%error by command ID: "%end <id> <number>" or "%error <id> <number>"
+        // Match %end/%error by full %begin identity:
+        // "%end <timestamp> <command_number> [<flags>]" or "%error <timestamp> <command_number> [<flags>]"
+        // If any present field doesn't match the open block, treat the line as
+        // response payload (e.g., capture-pane output containing "%end ...").
         if (line.startsWith("%end ") || line.startsWith("%error ")) {
-            bool success = line.startsWith("%end ");
-            int idEnd = line.indexOf(' ', success ? 5 : 7);
-            QByteArray idToken = (idEnd > 0) ? line.mid(success ? 5 : 7, idEnd - (success ? 5 : 7)) : line.mid(success ? 5 : 7);
-            bool ok = false;
-            int endId = idToken.toInt(&ok);
-            if (ok && endId == _currentCommand.commandId) {
+            const bool success = line.startsWith("%end ");
+            const QList<QByteArray> parts = line.mid(success ? 5 : 7).split(' ');
+            bool tsOk = false;
+            const qint64 endTs = !parts.isEmpty() ? parts[0].toLongLong(&tsOk) : -1;
+            bool numOk = false;
+            const qint64 endNum = parts.size() >= 2 ? parts[1].toLongLong(&numOk) : -1;
+            bool flagsOk = false;
+            const int endFlags = parts.size() >= 3 ? parts[2].toInt(&flagsOk) : -1;
+
+            const bool tsMatches = tsOk && endTs == _currentCommand.commandTimestamp;
+            const bool numMatches =
+                (_currentCommand.commandNumber < 0) ? (parts.size() < 2) : (parts.size() >= 2 && numOk && endNum == _currentCommand.commandNumber);
+            const bool flagsMatches =
+                (_currentCommand.commandFlags < 0) ? (parts.size() <= 2) : (parts.size() == 3 && flagsOk && endFlags == _currentCommand.commandFlags);
+
+            if (tsMatches && numMatches && flagsMatches && parts.size() <= 3) {
                 finishCurrentCommand(success);
+                return;
             }
-            // If ID doesn't match, ignore (could be a nested server response)
-            return;
         }
         // tmux can interleave notifications (%session-changed,
         // %window-add, etc.) inside server-originated blocks as
@@ -85,21 +97,31 @@ void TmuxGateway::processLine(const QByteArray &line)
             Q_EMIT ready();
         }
 
-        // Format: %begin <command_id> <command_number> [<flags>]
+        // Format: %begin <timestamp> <command_number> [<flags>]
         QList<QByteArray> parts = line.mid(7).split(' ');
-        int commandId = -1;
+        qint64 commandTimestamp = -1;
+        qint64 commandNumber = -1;
+        int commandFlags = -1;
         bool clientOriginated = true;
         if (!parts.isEmpty()) {
             bool ok = false;
-            commandId = parts[0].toInt(&ok);
+            commandTimestamp = parts[0].toLongLong(&ok);
             if (!ok) {
-                commandId = -1;
+                commandTimestamp = -1;
+            }
+        }
+        if (parts.size() >= 2) {
+            bool ok = false;
+            commandNumber = parts[1].toLongLong(&ok);
+            if (!ok) {
+                commandNumber = -1;
             }
         }
         if (parts.size() >= 3) {
             bool ok = false;
             int flags = parts[2].toInt(&ok);
             if (ok) {
+                commandFlags = flags;
                 clientOriginated = (flags & 0x01) != 0;
             }
         }
@@ -109,11 +131,15 @@ void TmuxGateway::processLine(const QByteArray &line)
             _inResponseBlock = true;
             _serverOriginated = true;
             _currentCommand = PendingCommand();
-            _currentCommand.commandId = commandId;
+            _currentCommand.commandTimestamp = commandTimestamp;
+            _currentCommand.commandNumber = commandNumber;
+            _currentCommand.commandFlags = commandFlags;
             return;
         }
         _currentCommand = _pendingCommands.dequeue();
-        _currentCommand.commandId = commandId;
+        _currentCommand.commandTimestamp = commandTimestamp;
+        _currentCommand.commandNumber = commandNumber;
+        _currentCommand.commandFlags = commandFlags;
         _inResponseBlock = true;
         _serverOriginated = false;
         return;
@@ -168,6 +194,9 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
             return std::nullopt;
         }
         int windowId = parseWindowId(parts[0]);
+        if (windowId < 0) {
+            return std::nullopt;
+        }
         QString layout = QString::fromUtf8(parts[1]);
         QString visibleLayout;
         bool zoomed = false;
@@ -181,11 +210,17 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
 
     } else if (line.startsWith("%window-add ")) {
         int windowId = parseWindowId(line.mid(12));
+        if (windowId < 0) {
+            return std::nullopt;
+        }
         return TmuxWindowAddedNotification{windowId};
 
     } else if (line.startsWith("%window-close ") || line.startsWith("%unlinked-window-close ")) {
         QByteArray rest = line.startsWith("%window-close ") ? line.mid(14) : line.mid(23);
         int windowId = parseWindowId(rest.split(' ').first());
+        if (windowId < 0) {
+            return std::nullopt;
+        }
         return TmuxWindowClosedNotification{windowId};
 
     } else if (line.startsWith("%window-renamed ")) {
@@ -195,6 +230,9 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
             return std::nullopt;
         }
         int windowId = parseWindowId(rest.left(spaceIdx));
+        if (windowId < 0) {
+            return std::nullopt;
+        }
         QString name = QString::fromUtf8(rest.mid(spaceIdx + 1));
         return TmuxWindowRenamedNotification{windowId, name};
 
@@ -205,6 +243,9 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
         }
         int windowId = parseWindowId(parts[0]);
         int paneId = parsePaneId(parts[1]);
+        if (windowId < 0 || paneId < 0) {
+            return std::nullopt;
+        }
         return TmuxWindowPaneChangedNotification{windowId, paneId};
 
     } else if (line.startsWith("%session-changed ")) {
@@ -214,6 +255,9 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
             return std::nullopt;
         }
         int sessionId = parseSessionId(rest.left(spaceIdx));
+        if (sessionId < 0) {
+            return std::nullopt;
+        }
         QString name = QString::fromUtf8(rest.mid(spaceIdx + 1));
         return TmuxSessionChangedNotification{sessionId, name};
 
@@ -221,7 +265,7 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
         QString name = QString::fromUtf8(line.mid(17));
         return TmuxSessionRenamedNotification{name};
 
-    } else if (line.startsWith("%sessions-changed")) {
+    } else if (line == "%sessions-changed" || line.startsWith("%sessions-changed ")) {
         return TmuxSessionsChangedNotification{};
 
     } else if (line.startsWith("%session-window-changed ")) {
@@ -231,6 +275,9 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
         }
         int sessionId = parseSessionId(parts[0]);
         int windowId = parseWindowId(parts[1]);
+        if (sessionId < 0 || windowId < 0) {
+            return std::nullopt;
+        }
         return TmuxSessionWindowChangedNotification{sessionId, windowId};
 
     } else if (line.startsWith("%subscription-changed ")) {
@@ -267,32 +314,49 @@ std::optional<TmuxNotification> TmuxGateway::parseNotification(const QByteArray 
 
     } else if (line.startsWith("%pause ")) {
         int paneId = parsePaneId(line.mid(7));
+        if (paneId < 0) {
+            return std::nullopt;
+        }
         return TmuxPanePausedNotification{paneId};
 
     } else if (line.startsWith("%continue ")) {
         int paneId = parsePaneId(line.mid(10));
+        if (paneId < 0) {
+            return std::nullopt;
+        }
         return TmuxPaneContinuedNotification{paneId};
 
     } else if (line.startsWith("%pane-mode-changed ")) {
         int paneId = parsePaneId(line.mid(19));
+        if (paneId < 0) {
+            return std::nullopt;
+        }
         return TmuxPaneModeChangedNotification{paneId};
 
     } else if (line.startsWith("%client-session-changed ")) {
-        // %client-session-changed clientname $sessionId sessionname
-        QList<QByteArray> parts = line.mid(24).split(' ');
-        if (parts.size() < 3) {
+        // %client-session-changed clientname $sessionId session name...
+        const QByteArray rest = line.mid(24);
+        const int firstSpace = rest.indexOf(' ');
+        if (firstSpace < 0) {
             return std::nullopt;
         }
-        QString clientName = QString::fromUtf8(parts[0]);
-        int sessionId = parseSessionId(parts[1]);
-        QString sessionName = QString::fromUtf8(parts[2]);
+        const int secondSpace = rest.indexOf(' ', firstSpace + 1);
+        if (secondSpace < 0) {
+            return std::nullopt;
+        }
+        const QString clientName = QString::fromUtf8(rest.left(firstSpace));
+        const int sessionId = parseSessionId(rest.mid(firstSpace + 1, secondSpace - firstSpace - 1));
+        if (sessionId < 0) {
+            return std::nullopt;
+        }
+        const QString sessionName = QString::fromUtf8(rest.mid(secondSpace + 1));
         return TmuxClientSessionChangedNotification{clientName, sessionId, sessionName};
 
     } else if (line.startsWith("%client-detached ")) {
         QString clientName = QString::fromUtf8(line.mid(17));
         return TmuxClientDetachedNotification{clientName};
 
-    } else if (line.startsWith("%exit")) {
+    } else if (line == "%exit" || line.startsWith("%exit ")) {
         QString reason;
         if (line.length() > 6) {
             reason = QString::fromUtf8(line.mid(6));
@@ -351,7 +415,24 @@ void TmuxGateway::handleNotification(const QByteArray &line)
                 Q_EMIT clientDetached(n.clientName);
             } else if constexpr (std::is_same_v<T, TmuxExitNotification>) {
                 _exited = true;
+                _inResponseBlock = false;
+                _serverOriginated = false;
+                QList<CommandCallback> pendingCallbacks;
+                if (_currentCommand.callback) {
+                    pendingCallbacks.append(std::move(_currentCommand.callback));
+                }
+                _currentCommand = PendingCommand();
+                while (!_pendingCommands.isEmpty()) {
+                    PendingCommand pending = _pendingCommands.dequeue();
+                    if (pending.callback) {
+                        pendingCallbacks.append(std::move(pending.callback));
+                    }
+                }
+                updateCommandTimeout();
                 Q_EMIT exitReceived(n.reason);
+                for (const auto &cb : pendingCallbacks) {
+                    cb(false, QString());
+                }
             }
         },
         notification.value());
@@ -359,14 +440,15 @@ void TmuxGateway::handleNotification(const QByteArray &line)
 
 void TmuxGateway::finishCurrentCommand(bool success)
 {
-    _inResponseBlock = false;
-    qCDebug(KonsoleTmuxGateway) << "finishCommand:" << (success ? "OK" : "FAIL") << "cmd=" << _currentCommand.command
-                                << "response=" << _currentCommand.response.left(200);
-    if (_currentCommand.callback) {
-        _currentCommand.callback(success, _currentCommand.response);
-    }
+    PendingCommand finished = std::move(_currentCommand);
     _currentCommand = PendingCommand();
+    _inResponseBlock = false;
+    _serverOriginated = false;
     updateCommandTimeout();
+    qCDebug(KonsoleTmuxGateway) << "finishCommand:" << (success ? "OK" : "FAIL") << "cmd=" << finished.command << "response=" << finished.response.left(200);
+    if (finished.callback) {
+        finished.callback(success, finished.response);
+    }
 }
 
 void TmuxGateway::setCommandTimeoutMs(int ms)
@@ -464,25 +546,51 @@ void TmuxGateway::sendKeys(int paneId, const QByteArray &data)
             || c == '_';
     };
 
-    auto isUtf8LeadByte = [](unsigned char c) -> bool {
-        return c >= 0xC0 && c <= 0xF4;
-    };
-
     auto isUtf8ContinuationByte = [](unsigned char c) -> bool {
         return (c & 0xC0) == 0x80;
     };
 
-    // Return the expected byte count for a UTF-8 lead byte, or 0 if invalid.
-    auto utf8SequenceLength = [](unsigned char c) -> int {
-        if (c < 0xC0)
+    // Return the byte length of a valid, complete RFC 3629 UTF-8 multi-byte
+    // sequence starting at `pos`, or 0 if invalid or truncated. Checking this
+    // up front avoids entering the literal branch on malformed lead bytes
+    // (which previously looped forever without advancing `i`).
+    auto validUtf8Length = [&](int pos) -> int {
+        const unsigned char b0 = static_cast<unsigned char>(data[pos]);
+        int seqLen = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            seqLen = 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            seqLen = 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            seqLen = 4;
+        } else {
             return 0;
-        if (c < 0xE0)
-            return 2;
-        if (c < 0xF0)
-            return 3;
-        if (c <= 0xF4)
-            return 4;
-        return 0;
+        }
+        if (pos + seqLen > data.size()) {
+            return 0;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(data[pos + 1]);
+        if (!isUtf8ContinuationByte(b1)) {
+            return 0;
+        }
+        if (b0 == 0xE0 && b1 < 0xA0) {
+            return 0; // overlong 3-byte
+        }
+        if (b0 == 0xED && b1 >= 0xA0) {
+            return 0; // UTF-16 surrogate
+        }
+        if (b0 == 0xF0 && b1 < 0x90) {
+            return 0; // overlong 4-byte
+        }
+        if (b0 == 0xF4 && b1 >= 0x90) {
+            return 0; // > U+10FFFF
+        }
+        for (int j = 2; j < seqLen; ++j) {
+            if (!isUtf8ContinuationByte(static_cast<unsigned char>(data[pos + j]))) {
+                return 0;
+            }
+        }
+        return seqLen;
     };
 
     // Well-known terminal escape sequences → tmux key names. In normal pane
@@ -526,12 +634,10 @@ void TmuxGateway::sendKeys(int paneId, const QByteArray &data)
         if (remaining >= 1) {
             switch (at(0)) {
             case '\r':
-            case '\n':
                 return {1, "Enter"};
             case '\t':
                 return {1, "Tab"};
             case 0x7f:
-            case 0x08:
                 return {1, "BSpace"};
             }
         }
@@ -546,42 +652,39 @@ void TmuxGateway::sendKeys(int paneId, const QByteArray &data)
             i += consumed;
             continue;
         }
-        unsigned char byte = static_cast<unsigned char>(data[i]);
-        if (isAsciiLiteral(data[i]) || isUtf8LeadByte(byte)) {
-            // Collect run of literal ASCII characters and UTF-8 sequences (max 1000 bytes)
+        const int utf8Len = validUtf8Length(i);
+        if (isAsciiLiteral(data[i]) || utf8Len > 0) {
+            // Collect run of literal ASCII characters and valid UTF-8 sequences (max 1000 bytes)
             QByteArray literal;
             while (i < data.size() && literal.size() < 1000) {
-                unsigned char b = static_cast<unsigned char>(data[i]);
                 if (isAsciiLiteral(data[i])) {
                     literal.append(data[i]);
                     i++;
-                } else if (isUtf8LeadByte(b)) {
-                    int seqLen = utf8SequenceLength(b);
-                    // Verify we have enough bytes and they are valid continuation bytes
-                    if (i + seqLen > data.size()) {
-                        break;
-                    }
-                    bool valid = true;
-                    for (int j = 1; j < seqLen; j++) {
-                        if (!isUtf8ContinuationByte(static_cast<unsigned char>(data[i + j]))) {
-                            valid = false;
-                            break;
-                        }
-                    }
-                    if (!valid) {
+                } else {
+                    const int seqLen = validUtf8Length(i);
+                    if (seqLen <= 0) {
                         break;
                     }
                     literal.append(data.mid(i, seqLen));
                     i += seqLen;
-                } else {
-                    break;
                 }
             }
             sendCommand(TmuxCommand(QStringLiteral("send-keys")).flag(QStringLiteral("-l")).paneTarget(paneId).arg(QString::fromUtf8(literal)));
+        } else if (static_cast<unsigned char>(data[i]) >= 0x80) {
+            // Raw high bytes (invalid/truncated UTF-8) must use `send-keys -H`
+            // so tmux delivers exact bytes instead of re-encoding Unicode codepoints.
+            QStringList rawHex;
+            while (i < data.size() && static_cast<unsigned char>(data[i]) >= 0x80 && validUtf8Length(i) == 0 && rawHex.size() < 125) {
+                const unsigned char b = static_cast<unsigned char>(data[i]);
+                rawHex.append(QStringLiteral("%1").arg(b, 2, 16, QLatin1Char('0')));
+                i++;
+            }
+            sendCommand(TmuxCommand(QStringLiteral("send-keys")).flag(QStringLiteral("-H")).paneTarget(paneId).arg(rawHex.join(QLatin1Char(' '))));
         } else {
-            // Collect run of hex-encoded characters (max 125)
+            // Collect run of ASCII control/symbol hex-encoded characters (max 125)
             QStringList hexParts;
-            while (i < data.size() && !isAsciiLiteral(data[i]) && !isUtf8LeadByte(static_cast<unsigned char>(data[i])) && hexParts.size() < 125) {
+            while (i < data.size() && !isAsciiLiteral(data[i]) && static_cast<unsigned char>(data[i]) < 0x80 && matchNamedKey(i).second == nullptr
+                   && hexParts.size() < 125) {
                 unsigned char b = static_cast<unsigned char>(data[i]);
                 if (b == 0) {
                     hexParts.append(QStringLiteral("C-Space"));

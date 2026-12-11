@@ -23,6 +23,7 @@ private Q_SLOTS:
     void testParseRowsHandlesEmptyResponse();
     void testParseRowsDropsMalformedRecords();
     void testFieldsWithDuplicateBoundaryNonceAreDistinct();
+    void testParseRowsPreservesTrailingNewlineEmptySingleFieldAndOutlivesSpec();
 };
 }
 

@@ -29,14 +29,14 @@
 
 namespace Konsole
 {
-TmuxRshProcess::TmuxRshProcess(const QString &command, QObject *parent)
+TmuxRshProcess::TmuxRshProcess(const QString &command, bool allowSilentPrompt, QObject *parent)
     : KPtyProcess(parent)
     , _dialog(new QDialog())
     , _display(new TerminalDisplay(_dialog))
     , _session(SessionManager::instance()->createVirtualSession(ProfileManager::instance()->defaultProfile()))
     , _promptTimer(new QTimer(this))
+    , _allowSilentPrompt(allowSilentPrompt)
 {
-    _session->setParent(this);
     setPtyChannels(StdinChannel | StderrChannel);
     _dialog->setAttribute(Qt::WA_QuitOnClose, false);
     _dialog->setWindowTitle(i18nc("@title:window", "Remote Shell — %1", command));
@@ -72,9 +72,10 @@ TmuxRshProcess::TmuxRshProcess(const QString &command, QObject *parent)
     _promptTimer->setSingleShot(true);
     connect(_promptTimer, &QTimer::timeout, this, &TmuxRshProcess::showPrompt);
     connect(this, &QProcess::started, this, [this]() {
-        // Even a wrapper reading silently needs an input window. Explicit
-        // askpass users already have their own UI for that case.
-        if (processEnvironment().value(QStringLiteral("SSH_ASKPASS_REQUIRE")) != QLatin1String("force")) {
+        // Even a wrapper reading silently needs an input window on first
+        // launch. On reconnect, only actual prompt output should open the
+        // window and suspend the reconnect handshake deadline.
+        if (_allowSilentPrompt && processEnvironment().value(QStringLiteral("SSH_ASKPASS_REQUIRE")) != QLatin1String("force")) {
             _promptTimer->start(1000);
         }
     });
@@ -87,6 +88,9 @@ TmuxRshProcess::~TmuxRshProcess()
         waitForFinished(2000);
     }
     delete _dialog;
+    if (_session) {
+        static_cast<Session *>(_session.data())->close();
+    }
 }
 
 void TmuxRshProcess::receiveOutput(const QByteArray &data)

@@ -10,6 +10,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <memory>
 
 #include "konsoleprivate_export.h"
 
@@ -34,7 +35,7 @@ public:
 
     private:
         friend class TmuxFormatSpec;
-        const TmuxFormatSpec *_spec = nullptr;
+        std::shared_ptr<const QStringList> _fields;
         QStringList _values;
     };
 
@@ -52,7 +53,7 @@ public:
     QList<Row> parseRows(const QString &response) const;
 
 private:
-    QStringList _fields;
+    std::shared_ptr<const QStringList> _fields;
     QString _fieldSep;
     QString _recordSep;
 };

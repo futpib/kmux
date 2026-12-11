@@ -18,6 +18,7 @@
 #include "terminalDisplay/TerminalDisplay.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QLatin1StringView>
 #include <QLoggingCategory>
 #include <QProcessEnvironment>
@@ -37,6 +38,43 @@ namespace Konsole
 {
 
 constexpr QLatin1StringView CONTROL_CLIENT_TERM("xterm-256color");
+
+namespace
+{
+constexpr int kMaxDiagnosticBytes = 65536;
+
+bool isRemoteShellTransport(const QString &executable)
+{
+    const QString base = QFileInfo(executable).fileName();
+    return base == QLatin1String("ssh") || base == QLatin1String("rsh") || base == QLatin1String("dbclient");
+}
+
+bool isSafeShellWord(const QString &arg)
+{
+    if (arg.isEmpty()) {
+        return false;
+    }
+    for (const QChar ch : arg) {
+        const ushort u = ch.unicode();
+        const bool safe = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u == '.' || u == '/' || u == ':' || u == '='
+            || u == ',' || u == '@' || u == '+' || u == '-';
+        if (!safe) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString quoteForRemoteShell(const QString &arg)
+{
+    if (isSafeShellWord(arg)) {
+        return arg;
+    }
+    QString quoted = arg;
+    quoted.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+} // namespace
 
 TmuxProcessBridge::TmuxProcessBridge(ViewManager *viewManager, QObject *parent)
     : QObject(parent)
@@ -104,6 +142,7 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
     QString executable;
     QStringList leadingArgs;
 
+    bool quoteRemoteArgs = false;
     if (_rshCommand.isEmpty()) {
         if (resolvedTmuxPath.isEmpty()) {
             resolvedTmuxPath = QStandardPaths::findExecutable(QStringLiteral("tmux"));
@@ -120,15 +159,17 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
         }
         executable = _rshCommand.first();
         leadingArgs = _rshCommand.mid(1);
+        quoteRemoteArgs = isRemoteShellTransport(executable);
         // SSH does not forward TERM without a remote PTY. Set the terminal
         // type explicitly for the remote control connection.
-        leadingArgs << QStringLiteral("env") << QStringLiteral("TERM=%1").arg(CONTROL_CLIENT_TERM) << resolvedTmuxPath;
+        leadingArgs << QStringLiteral("env") << QStringLiteral("TERM=%1").arg(CONTROL_CLIENT_TERM)
+                    << (quoteRemoteArgs ? quoteForRemoteShell(resolvedTmuxPath) : resolvedTmuxPath);
     }
 
     _tmuxPath = resolvedTmuxPath;
 
     int fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
         return false;
     }
     _socketFd = fds[0];
@@ -139,7 +180,7 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
     const bool needsTerminal = !_rshCommand.isEmpty() && !TmuxReconnectPolicy::hasControllingTty();
     _policy->setGuiPromptVisible(false);
     if (needsTerminal) {
-        _rshProcess = new TmuxRshProcess(_rshCommand.join(QLatin1Char(' ')), this);
+        _rshProcess = new TmuxRshProcess(_rshCommand.join(QLatin1Char(' ')), !_policy->isReconnecting(), this);
         _process = _rshProcess;
         if (_rshProcess->pty()->masterFd() < 0) {
             ::close(childFd);
@@ -151,6 +192,15 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
         });
     } else {
         _process = new QProcess(this);
+        connect(_process, &QProcess::readyReadStandardError, this, [this]() {
+            if (!_process) {
+                return;
+            }
+            _stderrOutput.append(_process->readAllStandardError());
+            if (_stderrOutput.size() > kMaxDiagnosticBytes) {
+                _stderrOutput = _stderrOutput.right(kMaxDiagnosticBytes);
+            }
+        });
     }
     // tmux records the control process's TERM as client_termname. kmux
     // presents the same xterm-compatible terminal as a normal
@@ -165,9 +215,15 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
         if (parentModifier) {
             parentModifier();
         }
-        dup2(childFd, STDOUT_FILENO);
-        ::close(childFd);
-        ::close(fds[0]);
+        if (childFd != STDOUT_FILENO) {
+            dup2(childFd, STDOUT_FILENO);
+            ::close(childFd);
+        } else {
+            fcntl(STDOUT_FILENO, F_SETFD, 0);
+        }
+        if (fds[0] != STDOUT_FILENO) {
+            ::close(fds[0]);
+        }
     });
 
     _readNotifier = new QSocketNotifier(_socketFd, QSocketNotifier::Read, this);
@@ -175,17 +231,24 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
     connect(_process, &QProcess::finished, this, &TmuxProcessBridge::onProcessFinished);
 
     QStringList args = leadingArgs;
-    args << _tmuxArgs;
+    auto appendRemoteArg = [&](const QString &arg) {
+        args << (quoteRemoteArgs ? quoteForRemoteShell(arg) : arg);
+    };
+    for (const QString &arg : std::as_const(_tmuxArgs)) {
+        appendRemoteArg(arg);
+    }
     if (KonsoleTmuxBridge().isDebugEnabled()) {
-        args << QStringLiteral("-vvvv");
+        appendRemoteArg(QStringLiteral("-vvvv"));
         const QString logDir = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + QStringLiteral("/kmux/tmux-logs");
         if (QDir().mkpath(logDir)) {
             _process->setWorkingDirectory(logDir);
         }
     }
-    args << QStringLiteral("-u");
-    args << QStringLiteral("-C");
-    args << command;
+    appendRemoteArg(QStringLiteral("-u"));
+    appendRemoteArg(QStringLiteral("-C"));
+    for (const QString &arg : command) {
+        appendRemoteArg(arg);
+    }
     _process->start(executable, args);
 
     ::close(childFd);
@@ -197,6 +260,7 @@ bool TmuxProcessBridge::spawnProcess(const QStringList &command)
 
     _readBuffer.clear();
     _startupOutput.clear();
+    _stderrOutput.clear();
     _policy->onSpawnStarted();
     return true;
 }
@@ -228,6 +292,7 @@ void TmuxProcessBridge::connectGatewayBridgeSignals()
             _rshProcess->finishAuthentication();
         }
         _startupOutput.clear();
+        _stderrOutput.clear();
         if (_controller) {
             _controller->clearExplicitDetach();
         }
@@ -299,6 +364,8 @@ void TmuxProcessBridge::onReadyRead()
             if (!_policy->isReady()) {
                 _startupOutput.append(buf, n);
             }
+        } else if (n < 0 && errno == EINTR) {
+            continue;
         } else {
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 if (_readNotifier) {
@@ -339,8 +406,19 @@ void TmuxProcessBridge::onReadyRead()
 QString TmuxProcessBridge::processExitReason(int exitCode, QProcess::ExitStatus exitStatus) const
 {
     const QString out = QString::fromUtf8(_startupOutput).trimmed();
-    const QString err = _rshProcess ? QString::fromUtf8(_rshProcess->diagnosticOutput()).trimmed()
-                                    : (_process ? QString::fromUtf8(_process->readAllStandardError()).trimmed() : QString());
+    QByteArray stderrBytes;
+    if (_rshProcess) {
+        stderrBytes = _rshProcess->diagnosticOutput();
+    } else {
+        stderrBytes = _stderrOutput;
+        if (_process) {
+            stderrBytes.append(_process->readAllStandardError());
+        }
+        if (stderrBytes.size() > kMaxDiagnosticBytes) {
+            stderrBytes = stderrBytes.right(kMaxDiagnosticBytes);
+        }
+    }
+    const QString err = QString::fromUtf8(stderrBytes).trimmed();
     QString reason = QStringLiteral("exit code %1").arg(exitCode);
     if (exitStatus == QProcess::CrashExit) {
         reason += QStringLiteral(" (process crashed)");
@@ -376,12 +454,32 @@ void TmuxProcessBridge::onProcessFinished(int exitCode, QProcess::ExitStatus exi
                 _startupOutput.append(buf, n);
             }
             total += n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
         } else {
             break;
         }
     }
     qWarning() << "TmuxProcessBridge: process finished, exitCode=" << exitCode << "exitStatus=" << exitStatus << "drained=" << total << "bytes"
                << "readBuffer=" << _readBuffer.left(500);
+
+    // Process any final lines buffered before SIGCHLD arrived (notably `%exit`),
+    // so clean server-side detaches aren't misclassified as unexpected drops.
+    if (_gateway) {
+        int pos;
+        while ((pos = _readBuffer.indexOf('\n')) != -1) {
+            const QByteArray line = _readBuffer.left(pos);
+            _readBuffer.remove(0, pos + 1);
+            if (_gateway) {
+                _gateway->processLine(line);
+            }
+        }
+        if (!_readBuffer.isEmpty() && _gateway) {
+            const QByteArray trailing = _readBuffer;
+            _readBuffer.clear();
+            _gateway->processLine(trailing);
+        }
+    }
 
     syncPolicySessionFacts();
     _policy->onProcessFinished(processExitReason(exitCode, exitStatus));
@@ -411,7 +509,7 @@ void TmuxProcessBridge::teardownTransport()
     if (_gateway) {
         disconnect(_gateway, nullptr, this, nullptr);
         if (_controller) {
-            disconnect(_gateway, nullptr, _controller, nullptr);
+            _controller->rebindGateway(nullptr);
         }
         _gateway->setParent(nullptr);
         _gateway->deleteLater();
@@ -453,7 +551,7 @@ void TmuxProcessBridge::spawnReconnectClient()
 
     teardownTransport();
 
-    const QStringList attachCmd = {QStringLiteral("attach-session"), QStringLiteral("-t"), sessionName};
+    const QStringList attachCmd = {QStringLiteral("attach-session"), QStringLiteral("-t"), QLatin1Char('=') + sessionName};
     if (!spawnProcess(attachCmd)) {
         _policy->onHandshakeFailed(QStringLiteral("failed to spawn tmux client"));
         return;

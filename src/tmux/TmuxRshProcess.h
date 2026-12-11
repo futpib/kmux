@@ -8,6 +8,9 @@
 #define TMUXRSHPROCESS_H
 
 #include <KPtyProcess>
+#include <QPointer>
+
+#include "konsoleprivate_export.h"
 
 class QDialog;
 class QTimer;
@@ -19,11 +22,11 @@ class VirtualSession;
 
 // Supplies a local terminal for rsh authentication without putting tmux's
 // stdout protocol through terminal emulation or terminal output processing.
-class TmuxRshProcess : public KPtyProcess
+class KONSOLEPRIVATE_EXPORT TmuxRshProcess : public KPtyProcess
 {
     Q_OBJECT
 public:
-    explicit TmuxRshProcess(const QString &command, QObject *parent = nullptr);
+    explicit TmuxRshProcess(const QString &command, bool allowSilentPrompt = true, QObject *parent = nullptr);
     ~TmuxRshProcess() override;
 
     void receiveOutput(const QByteArray &data);
@@ -42,11 +45,12 @@ private:
 
     QDialog *_dialog;
     TerminalDisplay *_display;
-    VirtualSession *_session;
+    QPointer<VirtualSession> _session;
     QTimer *_promptTimer;
     QByteArray _diagnosticOutput;
     QByteArray _pendingControlData;
     bool _authenticating = true;
+    bool _allowSilentPrompt = true;
 };
 }
 

@@ -32,6 +32,14 @@ TmuxReconnectPolicy::TmuxReconnectPolicy(QObject *parent)
     _ttyHintTimer = new QTimer(this);
     _ttyHintTimer->setSingleShot(true);
     connect(_ttyHintTimer, &QTimer::timeout, this, &TmuxReconnectPolicy::onTtyPasswordHint);
+    _retryTimer = new QTimer(this);
+    _retryTimer->setSingleShot(true);
+    connect(_retryTimer, &QTimer::timeout, this, [this]() {
+        if (_state != State::WaitingForRetry || !_hasSessionName) {
+            return;
+        }
+        startReconnect();
+    });
 }
 
 TmuxReconnectPolicy::State TmuxReconnectPolicy::state() const
@@ -191,6 +199,7 @@ void TmuxReconnectPolicy::requestReconnect(bool processStillRunning)
     }
     _manualReconnect = true;
     _autoReconnectAttempts = 0;
+    _retryTimer->stop();
     if (processStillRunning) {
         _killThenReconnect = true;
         Q_EMIT killProcessRequested();
@@ -225,6 +234,7 @@ void TmuxReconnectPolicy::abort()
 
 void TmuxReconnectPolicy::startReconnect()
 {
+    _retryTimer->stop();
     _state = State::Reconnecting;
     ++_autoReconnectAttempts;
     Q_EMIT bannerChanged(TmuxConnectionBanner::Reconnecting);
@@ -235,12 +245,7 @@ void TmuxReconnectPolicy::scheduleAutoReconnect()
 {
     const int shift = qBound(0, _autoReconnectAttempts - 1, 3);
     const int delayMs = 1000 * (1 << shift);
-    QTimer::singleShot(delayMs, this, [this]() {
-        if (_state == State::Live || _state == State::Dead || !_hasSessionName) {
-            return;
-        }
-        startReconnect();
-    });
+    _retryTimer->start(delayMs);
 }
 
 bool TmuxReconnectPolicy::shouldAutoReconnect() const
@@ -279,6 +284,7 @@ void TmuxReconnectPolicy::stopWatchdogs()
 {
     _handshakeTimer->stop();
     _ttyHintTimer->stop();
+    _retryTimer->stop();
 }
 
 void TmuxReconnectPolicy::onHandshakeTimeout()

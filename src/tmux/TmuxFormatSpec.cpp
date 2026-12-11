@@ -24,7 +24,7 @@ QString makeBoundary(QLatin1String role, quint32 nonce)
 } // namespace
 
 TmuxFormatSpec::TmuxFormatSpec(QStringList fieldNames)
-    : _fields(std::move(fieldNames))
+    : _fields(std::make_shared<const QStringList>(std::move(fieldNames)))
 {
     auto *rng = QRandomGenerator::system();
     _fieldSep = makeBoundary(QLatin1String("FS"), rng->generate());
@@ -34,11 +34,11 @@ TmuxFormatSpec::TmuxFormatSpec(QStringList fieldNames)
 QString TmuxFormatSpec::tmuxFormatString() const
 {
     QString s;
-    for (int i = 0; i < _fields.size(); ++i) {
+    for (int i = 0; i < _fields->size(); ++i) {
         if (i > 0) {
             s += _fieldSep;
         }
-        s += QStringLiteral("#{") + _fields[i] + QLatin1Char('}');
+        s += QStringLiteral("#{") + _fields->at(i) + QLatin1Char('}');
     }
     // Explicit record terminator — don't rely on tmux's automatic `\n` after
     // each format result, since field values may legitimately contain newlines.
@@ -49,30 +49,32 @@ QString TmuxFormatSpec::tmuxFormatString() const
 QList<TmuxFormatSpec::Row> TmuxFormatSpec::parseRows(const QString &response) const
 {
     QList<Row> rows;
+    if (_fields->isEmpty()) {
+        return rows;
+    }
+    // Every valid record is terminated by _recordSep. The trailing slice after
+    // the final _recordSep is only tmux's trailing newline (or empty).
     const QStringList records = response.split(_recordSep);
-    for (const QString &rec : records) {
-        // tmux still appends `\n` after each `-F` result, which lands as a
-        // leading newline on the *next* record after we split on the record
-        // separator. Strip just `\n`/`\r` (not all whitespace) so legitimate
-        // leading tabs/spaces inside the first field aren't lost.
-        int begin = 0;
-        int end = rec.size();
-        while (begin < end && (rec[begin] == QLatin1Char('\n') || rec[begin] == QLatin1Char('\r'))) {
-            ++begin;
+    const int recordCount = records.size() - 1;
+    for (int i = 0; i < recordCount; ++i) {
+        QString rec = records[i];
+        // tmux appends `\n` (or `\r\n`) after each `-F` result, which lands at
+        // the start of the *next* record after splitting on `_recordSep`.
+        // Strip only that single delimiter newline so legitimate leading/trailing
+        // newlines inside field values are preserved.
+        if (i > 0) {
+            if (rec.startsWith(QLatin1String("\r\n"))) {
+                rec.remove(0, 2);
+            } else if (rec.startsWith(QLatin1Char('\n'))) {
+                rec.remove(0, 1);
+            }
         }
-        while (end > begin && (rec[end - 1] == QLatin1Char('\n') || rec[end - 1] == QLatin1Char('\r'))) {
-            --end;
-        }
-        if (begin == end) {
-            continue;
-        }
-        const QString trimmed = rec.mid(begin, end - begin);
-        QStringList values = trimmed.split(_fieldSep);
-        if (values.size() != _fields.size()) {
+        QStringList values = rec.split(_fieldSep);
+        if (values.size() != _fields->size()) {
             continue;
         }
         Row row;
-        row._spec = this;
+        row._fields = _fields;
         row._values = std::move(values);
         rows.append(std::move(row));
     }
@@ -81,10 +83,10 @@ QList<TmuxFormatSpec::Row> TmuxFormatSpec::parseRows(const QString &response) co
 
 QString TmuxFormatSpec::Row::value(const QString &fieldName) const
 {
-    if (!_spec) {
+    if (!_fields) {
         return {};
     }
-    const int idx = _spec->_fields.indexOf(fieldName);
+    const int idx = _fields->indexOf(fieldName);
     if (idx < 0 || idx >= _values.size()) {
         return {};
     }
