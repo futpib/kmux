@@ -362,13 +362,12 @@ set_target_properties(konsoleapp PROPERTIES
 install(TARGETS konsoleapp ${KDE_INSTALL_TARGETS_DEFAULT_ARGS} LIBRARY NAMELINK_SKIP)
 
 
-# Sets the icon on Windows and OSX
-ecm_add_app_icon(ICONS_SOURCES ICONS ${ICONS_SRCS})
-
-set(ICONS_SOURCES)
 add_executable(kmux
     main.cpp
 )
+
+# Sets the icon on Windows and OSX
+ecm_add_app_icon(kmux ICONS ${ICONS_SRCS})
 
 target_link_libraries(kmux
     konsoleprivate
